@@ -2,7 +2,8 @@
 
 A Foundry VTT module, **Cover: Quadtree View** (id `cover-quadtree-view`), and the script
 library it runs on. The library is written in [daslang](https://daslang.io/), compiled to
-WebAssembly, and does its ray tests on the graphics card through WebGL 2.
+WebAssembly, and does its ray tests on the graphics card: through WebGL 2, or, where a user
+switches it on, through WebGPU (see [WebGL and WebGPU](#webgl-and-webgpu)).
 
 Everything that is worked out is worked out by the library. The module's JavaScript reads the
 scene from Foundry, says when something has to be worked out again, and puts the answers where
@@ -82,6 +83,7 @@ traced light at its height. Token and tile art stays flat on the map.
 | Path | What it is |
 |---|---|
 | `src/test_local_gpu.das` | The script library: ray tests, cover test, path tracer (the shaders are in it), where the light counts as lit, and the functions a caller reaches the three files below by. |
+| `src/webgpu_compute.das` | The ray tests, the cover test and the picture of the light worked out with WebGPU: the same shaders in WGSL, as compute shaders that read storage buffers, with the walls sorted into a grid for the rays of the picture. |
 | `src/sight.das` | Single lines of sight through a scene with heights, and what is seen in mirrors. |
 | `src/view3d.das` | The scene in perspective: the camera, what it sees as triangles and lines, and what the mouse is on. |
 | `src/isometric.das` | The outlines of what stands on the scene when it is looked at from the side. |
@@ -113,11 +115,66 @@ The library keeps what it is given between calls where it is asked often: the wa
 of sight, the lit places, the scene and the camera of the 3D view. `module/lib/test_local_gpu_api.js`
 works nothing out; it copies numbers into the library's memory and back.
 
+## WebGL and WebGPU
+
+The library holds two ways of working and changes between them while it runs: WebGL 2, and
+WebGPU in compute shaders (`cover.useWebGL()` and `cover.useWebGPU()` of the wrapper). In
+Foundry it is the module setting "Draw with WebGPU", kept per browser and off to begin with. A
+browser that gives no WebGPU device keeps to WebGL and says so.
+
+The answers are the same: a ray and the cover test to the last digit, the picture of the light
+but for the rounding of the graphics card (on the test map, 406 of 3.2 million bytes differ from
+WebGL's, by 2 of 255 at most), and so the places that count as lit.
+
+A WebGPU program cannot wait for what it has drawn, and the module asks for cover at moments
+that cannot wait (PF2E Visioner's wrappers). So nothing is read back through WebGPU itself:
+every answer goes into the texture of a canvas, and the wrapper reads that canvas by drawing it
+onto a plain one, which waits. Foundry's own renderer takes the picture of the light straight
+from the WebGPU canvas.
+
+The compute shaders are WebGL's fragment shaders run once per pixel in groups of 8 by 8: they
+read the map from storage buffers where WebGL reads textures of floats, and write their pixel
+themselves. For the picture of the light they do one thing differently. The walls are sorted
+into a grid of cells over the map, about twice as many cells as walls, which the shaders have
+in a storage buffer; a ray goes from cell to cell and looks at the walls listed there, until it
+has met what stops it, where WebGL goes through every wall for every ray. What a ray meets is
+the same.
+
+Not on WebGPU: `testRadAdaptive` and `testLightAdaptive` of the wrapper, which the module does
+not use, and the 3D view, which draws with a WebGL context of its own.
+
+`test/backends.html` times both on the test map (66 walls, 3 lights) and on the same map with
+every wall cut in four (264 walls), each call with reading back what it drew, and checks that
+the two answer alike. One run on a GeForce RTX 3080 with nothing else on it, the best of seven
+tries each, taken in turns:
+
+| | WebGL | WebGPU |
+|---|---|---|
+| A picture of 1024 pixels | 17 ms | 11 ms |
+| That picture, and where its light counts as lit | 19 ms | 13 ms |
+| A picture of 512 pixels | 7 ms | 5 ms |
+| A picture of 2048 pixels | 56 ms | 37 ms |
+| A picture with 128 paths a pixel | 49 ms | 29 ms |
+| The light straight from the sources only | 4 ms | 4 ms |
+| A picture of 1024 pixels, 264 walls | 56 ms | 19 ms |
+| A picture of 2048 pixels, 264 walls | 185 ms | 56 ms |
+| A ray | 0.9 ms | 1.4 ms |
+| A cover test of three targets | 1.0 ms | 1.6 ms |
+
+It is the grid that makes the picture faster, not WebGPU: the same shaders without it, going
+through every wall for every ray, took a fifth longer than WebGL's. With it a picture takes two
+thirds of WebGL's time on the test map, and a third with four times the walls, where WebGL
+takes three times as long as before and the grid not twice. A ray and the cover test are a
+handful of rays each, do not use the grid, and are slower on WebGPU by what reading back
+through a canvas costs.
+
 ## Building
 
 Needed:
 
-- daslang, built (below);
+- daslang, built (below), with the module
+  dasWebGPU installed under its `modules` folder (`modules\dasWebGPU`) and that module's
+  `_wasm_st` archive built;
 - the emscripten SDK (emsdk);
 - Windows PowerShell.
 
@@ -188,12 +245,17 @@ node test\server.mjs 8377 foundry=G:\Programming\Foundry\FoundryVTT-Node-14.370
   `window.h` to try things from the browser's console.
 - `test/scenario.mjs` runs through the module on that page (sight over walls and in mirrors,
   the traced light, cover, a ray, both views) and returns a digest of what the module answered
-  and drew; `compare` says where two digests differ. To compare with an earlier state of the
+  and drew; `compare` says where two digests differ. With the setting `webgpu` set on the page
+  before the run, it is the run of the module on WebGPU. To compare with an earlier state of the
   repository, check that state out somewhere, build its library, serve it with
   `before=<that folder>` and `before/pf2e-visioner=<this repository>\test\visioner` added to
   the command, and run the scenario on `module.html?module=/before/module` as well.
 
-Neither page stands in for a try in Foundry itself.
+- `http://127.0.0.1:8377/test/backends.html` has the library draw with WebGL and with WebGPU,
+  checks that the two answer alike, and times both. Times mean little in a tab that is not
+  shown.
+
+None of the pages stands in for a try in Foundry itself.
 
 ## In Foundry
 

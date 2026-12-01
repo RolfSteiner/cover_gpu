@@ -9,3 +9,4 @@
 
 # the compiler's cache, made next to the source it compiles
 .cache/
+.omc/

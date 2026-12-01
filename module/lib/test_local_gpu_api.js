@@ -7,6 +7,11 @@
 // This file works nothing out. It puts what a caller says into the memory of the script, calls
 // the script, and hands back what the script answers.
 //
+// The ray tests and the picture of the light are drawn with WebGL 2, or, after
+// `await cover.useWebGPU()`, worked out with WebGPU, in compute shaders. The answers are the
+// same, and every call still answers at once: what WebGPU has drawn is read off a canvas, which
+// waits for it.
+//
 //   import { cover } from './test_local_gpu_api.js';
 //   const { boxHits, wallHits } = cover.test(treeJson, [0, 0, 0], [6000, 4600, 0]);
 //
@@ -122,6 +127,72 @@ function call(exported, ...given) {
 	return result;
 }
 
+// --- WebGPU -------------------------------------------------------------------------------
+// The script works with a device this file makes, and writes textures of two canvases of this file:
+// one for the picture of the light, which a page can show, and one for the answers of the ray
+// tests, which are numbers written as pixels. A canvas is read by drawing it onto a plain one.
+
+/** How many pixels a row of answers has (BATCH_WIDTH of the script). */
+const BATCH = 1024;
+
+/** Null until `useWebGPU` has run: `{ device, picture, answers, reader }`, the two canvases each with its context. */
+let wgpu = null;
+
+/** True while the script draws with WebGPU. */
+let onWebGPU = false;
+
+/** What the device has reported since the last call, which the next call throws. */
+let deviceError = '';
+
+function webgpuCanvas(device, width, height) {
+	const made = document.createElement('canvas');
+	made.width = width;
+	made.height = height;
+	const context = made.getContext('webgpu');
+	// the script's compute shaders write the texture of the canvas themselves
+	context.configure({ device, format: 'rgba8unorm', alphaMode: 'opaque', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT });
+	return { canvas: made, context };
+}
+
+/** The texture a canvas shows next, as the script takes it. The script gives it up when it has drawn. */
+const targetOf = (shown) => BigInt(M.WebGPU.importJsTexture(shown.context.getCurrentTexture(), 0n));
+
+/** The first `height` rows of a WebGPU canvas, four bytes per pixel, top row first. Waits until they are drawn. */
+function pixelsOf(shown, width, height) {
+	const { canvas: plain, context } = wgpu.reader;
+	if (plain.width < width || plain.height < height) {
+		plain.width = Math.max(plain.width, width);
+		plain.height = Math.max(plain.height, height);
+	}
+	context.globalCompositeOperation = 'copy';
+	context.drawImage(shown.canvas, 0, 0);
+	if (deviceError) {
+		const text = deviceError;
+		deviceError = '';
+		throw new Error(`test_local_gpu: WebGPU: ${text}`);
+	}
+	return context.getImageData(0, 0, width, height).data;
+}
+
+/**
+ * Runs the first half of a ray test, which draws its answer into the canvas for answers, and
+ * returns the pixels of the answer. `begin` is called with the texture and how many rows it has,
+ * and says how many rows the answer takes; where the canvas has too few, it is made higher and
+ * `begin` is called again.
+ */
+function answersOf(begin) {
+	const shown = wgpu.answers;
+	let rows = begin(targetOf(shown), shown.canvas.height);
+	if (rows > shown.canvas.height) {
+		shown.canvas.height = rows * 2;
+		rows = begin(targetOf(shown), shown.canvas.height);
+	}
+	const pixels = rows > 0 ? pixelsOf(shown, BATCH, rows) : new Uint8ClampedArray(4);
+	const ptr = room(pixels.length);
+	M.HEAPU8.set(pixels, ptr);
+	return BigInt(ptr);
+}
+
 /** The list of numbers the script export called last handed back, copied out of its memory. */
 const resultDoubles = (count) => { const at = Number(M._test_local_gpu_lib_result_doubles(ctx)) / 8; return M.HEAPF64.slice(at, at + count); };
 const resultFloats = (count) => { const at = Number(M._test_local_gpu_lib_result_floats(ctx)) / 4; return M.HEAPF32.slice(at, at + count); };
@@ -205,7 +276,10 @@ export const cover = {
 		try {
 			// Reclaims the script memory of the previous call, whose result was copied out below.
 			M._test_local_gpu_lib_collect(ctx);
-			const result = M._test_local_gpu_lib_test(ctx, BigInt(pTree), BigInt(pA), BigInt(pB));
+			fresh();
+			const result = onWebGPU
+				? call(M._test_local_gpu_lib_wgpu_test_end, answersOf((into, rows) => call(M._test_local_gpu_lib_wgpu_test, BigInt(pTree), BigInt(pA), BigInt(pB), into, rows)))
+				: M._test_local_gpu_lib_test(ctx, BigInt(pTree), BigInt(pA), BigInt(pB));
 			const error = M._test_local_gpu_lib_last_error(ctx);
 			if (error) throw new Error(`test_local_gpu: ${readString(error)}`);
 			const values = parseJsonValues(readString(result));
@@ -331,9 +405,10 @@ export const cover = {
 	 */
 	traceLights(treeJson, lights, picture) {
 		const { width = 0, height = 0, samples = 0, bounces = 0, smoothing = 3, wallHeight = 0, antialias = 1, floor = 0, ceiling = Infinity } = picture || {};
-		if (width > 0 && height > 0 && (canvas.width !== width || canvas.height !== height)) {
-			canvas.width = width;
-			canvas.height = height;
+		const shown = onWebGPU ? wgpu.picture.canvas : canvas;
+		if (width > 0 && height > 0 && (shown.width !== width || shown.height !== height)) {
+			shown.width = width;
+			shown.height = height;
 		}
 		const pTree = allocString(treeJson);
 		fresh();
@@ -346,7 +421,10 @@ export const cover = {
 		}));
 		try {
 			M._test_local_gpu_lib_collect(ctx);
-			const result = call(M._test_local_gpu_lib_trace_lights, BigInt(pTree), pLights, lights.length, width, height, samples, bounces, smoothing, wallHeight, antialias, floor, Math.min(ceiling, 1e9));
+			const given = [BigInt(pTree), pLights, lights.length, width, height, samples, bounces, smoothing, wallHeight, antialias, floor, Math.min(ceiling, 1e9)];
+			const result = onWebGPU && width > 0 && height > 0
+				? call(M._test_local_gpu_lib_wgpu_trace_lights, ...given, targetOf(wgpu.picture))
+				: call(M._test_local_gpu_lib_trace_lights, ...given);
 			const values = parseJsonValues(readString(result));
 			if (values.length !== 1) {
 				throw new Error(`test_local_gpu: expected one result from the script, got ${values.length}`);
@@ -356,8 +434,51 @@ export const cover = {
 			M._free(pTree);
 		}
 	},
-	/** The canvas `testLightAdaptive` and `traceLights` draw their picture on; a page may put it into its document. */
-	canvas,
+	/**
+	 * The canvas `traceLights` draws its picture on; a page may put it into its document. It is
+	 * another canvas for WebGPU than for WebGL (`testLightAdaptive` always draws on WebGL's).
+	 */
+	get canvas() {
+		return onWebGPU ? wgpu.picture.canvas : canvas;
+	},
+	/** What the ray tests and the picture of the light are drawn with: 'webgl' or 'webgpu'. */
+	get backend() {
+		return onWebGPU ? 'webgpu' : 'webgl';
+	},
+	/**
+	 * Has `test`, `testCover`, `traceLights`, `litMap` and `readPicture` work with WebGPU from
+	 * now on. `testRadAdaptive` and `testLightAdaptive` stay on WebGL.
+	 * @returns {Promise<boolean>} false where the browser has no WebGPU or gives no device, and
+	 *   WebGL stays in use
+	 */
+	async useWebGPU() {
+		if (!wgpu) {
+			const adapter = await globalThis.navigator?.gpu?.requestAdapter();
+			const device = await adapter?.requestDevice();
+			if (!device) return false;
+			device.addEventListener('uncapturederror', (event) => {
+				deviceError ||= event.error?.message ?? String(event.error);
+				console.error('test_local_gpu: WebGPU', event.error);
+			});
+			const plain = document.createElement('canvas');
+			call(M._test_local_gpu_lib_wgpu_use, BigInt(M.WebGPU.importJsDevice(device, 0n)));
+			wgpu = { device, picture: webgpuCanvas(device, 16, 16), answers: webgpuCanvas(device, BATCH, 64),
+				reader: { canvas: plain, context: plain.getContext('2d', { willReadFrequently: true }) } };
+		}
+		onWebGPU = true;
+		return true;
+	},
+	/** Has everything work with WebGL again. */
+	useWebGL() {
+		onWebGPU = false;
+	},
+	/**
+	 * Resolves when everything drawn so far is drawn. With WebGL that is at once; with WebGPU
+	 * `traceLights` returns before its picture is there, and this waits for it without reading it.
+	 */
+	async drawn() {
+		if (onWebGPU) await wgpu.device.queue.onSubmittedWorkDone();
+	},
 	/**
 	 * The picture that is on `cover.canvas`, as numbers.
 	 *
@@ -365,6 +486,13 @@ export const cover = {
 	 *   pixel (red, green, blue, 255), row after row, starting with the BOTTOM row of the picture
 	 */
 	readPicture() {
+		if (onWebGPU) {
+			const { width, height } = wgpu.picture.canvas;
+			const rows = pixelsOf(wgpu.picture, width, height);
+			const data = new Uint8Array(width * height * 4);
+			for (let y = 0; y < height; y++) data.set(rows.subarray(y * width * 4, (y + 1) * width * 4), (height - 1 - y) * width * 4);
+			return { width, height, data };
+		}
 		const { width, height } = canvas;
 		const data = new Uint8Array(width * height * 4);
 		// the script leaves the canvas as what is drawn to and read from
@@ -430,7 +558,9 @@ export const cover = {
 		const pTargets = floats(targets.flatMap(([x, y, z, top = z, diameter = targetDiameter]) => [x, y, z, top, diameter]));
 		try {
 			M._test_local_gpu_lib_collect(ctx);
-			const result = call(M._test_local_gpu_lib_test_cover, BigInt(pTree), pSource, pTargets, targets.length, sourceDiameter, points, heights, keep ? 1 : 0);
+			const result = onWebGPU
+				? call(M._test_local_gpu_lib_wgpu_test_cover_end, answersOf((into, rows) => call(M._test_local_gpu_lib_wgpu_test_cover, BigInt(pTree), pSource, pTargets, targets.length, sourceDiameter, points, heights, into, rows)), keep ? 1 : 0)
+				: call(M._test_local_gpu_lib_test_cover, BigInt(pTree), pSource, pTargets, targets.length, sourceDiameter, points, heights, keep ? 1 : 0);
 			const values = parseJsonValues(readString(result));
 			if (values.length !== 1) {
 				throw new Error(`test_local_gpu: expected one result array from the script, got ${values.length}`);
@@ -451,11 +581,17 @@ export const cover = {
 	 *   elsewhere; null while there is no picture
 	 */
 	litMap(dimLevel, share) {
-		const { width, height } = canvas;
+		const { width, height } = onWebGPU ? wgpu.picture.canvas : canvas;
 		if (!(width > 0 && height > 0)) return null;
 		fresh();
 		const ptr = room(width * height * 4);
-		const pixels = call(M._test_local_gpu_lib_read_lit, dimLevel, share, BigInt(ptr));
+		let pixels;
+		if (onWebGPU) {
+			const drawn = pixelsOf(wgpu.picture, width, height);
+			const pDrawn = room(drawn.length);
+			M.HEAPU8.set(drawn, pDrawn);
+			pixels = call(M._test_local_gpu_lib_wgpu_read_lit, BigInt(pDrawn), dimLevel, share, BigInt(ptr));
+		} else pixels = call(M._test_local_gpu_lib_read_lit, dimLevel, share, BigInt(ptr));
 		if (pixels !== width * height) return null;
 		return { width, height, image: new Uint8ClampedArray(M.HEAPU8.slice(ptr, ptr + pixels * 4).buffer) };
 	},

@@ -12,6 +12,8 @@ require opengl/opengl_boost
 require sight
 require view3d
 require isometric
+require webgpu_compute
+require webgpu
 
 // Tests of rays against the walls of a map, a cover test and a path tracer for the map's light,
 // where every test of a ray against the walls runs on the graphics card through WebGL 2.
@@ -38,6 +40,12 @@ require isometric
 // functions a caller reaches them by at the end of this file: single lines of sight through
 // the map and what is seen in mirrors (sight.das), the scene in perspective (view3d.das) and
 // the outlines of the scene looked at from the side (isometric.das).
+//
+// A ray, the cover test and the picture of the light can be drawn with WebGPU instead of
+// WebGL, in compute shaders (webgpu_compute.das). The functions whose names begin with wgpu_,
+// at the end of this file, are the way to them. The answers are the same. What differs is that a
+// WebGPU program cannot wait for what it drew: such a function draws into a texture the caller
+// names and returns, the caller reads the pixels, and a second function makes the answer of them.
 //
 // test_light_adaptive can also draw a picture of the light, found by path tracing, onto the
 // canvas of the WebGL context, and trace_lights draws such a picture for any number of light
@@ -986,6 +994,13 @@ var litArea: float4
 
 // What the functions at the end of this file hand back as a list of numbers (see the results).
 var resultDoubles: array<double>
+
+// What a call that is answered in two halves keeps from the first for the second (see coverBegin
+// and wgpu_test).
+var heldEntries: array<Entry>
+var heldFlats: array<float4>
+var heldCovers: array<Cover>
+var heldDirections: array<float4>
 var resultFloats: array<float>
 var resultInts: array<int>
 
@@ -1008,6 +1023,11 @@ def test(var treeS:string; var ta:float3; var tb:float3) : string
 	flatten(scene.tree, entries, false)
 	uploadEntries(entries)
 	var inscope hits <- castOne(ta, tb - ta, length(entries))
+	return hitsJson(entries, hits)
+
+// test's answer: the objects of the entries the ray crosses the box of (hit 1 or 2), then those
+// whose wall it crosses as well (hit 2).
+def hitsJson(entries: array<Entry>; hits: array<int>) : string
 	var inscope o: array<Zobjects>
 	var inscope w: array<Zobjects>
 	for i, hit in entries, hits
@@ -1101,6 +1121,11 @@ def test_light_adaptive(var treeS:string; var p:float3; width:int; height:int; s
 // picture is drawn.
 [export]
 def trace_lights(var treeS:string; lights:float4?; count:int; width:int; height:int; samples:int; bounces:int; smoothing:int; wallHeight:float; fine:int; floor:float; ceiling:float) : string
+	return traceInto(treeS, lights, count, width, height, samples, bounces, smoothing, wallHeight, fine, floor, ceiling, null)
+
+// trace_lights' work. The picture is drawn onto the canvas of the WebGL context, or, with a
+// texture named, into that texture with WebGPU (see wgpu_trace_lights).
+def traceInto(var treeS:string; lights:float4?; count:int; width:int; height:int; samples:int; bounces:int; smoothing:int; wallHeight:float; fine:int; floor:float; ceiling:float; var into:WGPUTexture) : string
 	var inscope scene <- readScene(treeS)
 	var inscope entries: array<Entry>
 	flatten(scene.tree, entries, false)
@@ -1111,7 +1136,13 @@ def trace_lights(var treeS:string; lights:float4?; count:int; width:int; height:
 	let sourceCount = length(sources) / LIGHT_PIXELS
 	let wallCount = length(walls) / WALL_PIXELS
 	let flatCount = length(flats) / FLAT_PIXELS
-	if width > 0 && height > 0
+	if width > 0 && height > 0 && into != null
+		let area = scene.tree.bounds
+		pictureWidth = width
+		pictureHeight = height
+		pictureArea = float4(area.min.x, area.min.y, area.max.x - area.min.x, area.max.y - area.min.y)
+		cmpPicture(float4(area.min.x, area.min.y, area.max.x, area.max.y), walls, wallCount, sources, sourceCount, flats, floors, width, height, samples, bounces, smoothing, fine, floor, into)
+	elif width > 0 && height > 0
 		tracePicture(scene.tree.bounds, walls, wallCount, sources, sourceCount, flats, floors, width, height, samples, bounces, smoothing, fine, floor)
 	return sprint_json(Traced(lights = sourceCount, walls = wallCount, surfaces = flatCount), false)
 
@@ -1183,26 +1214,38 @@ def sourcesOf(lights: float4?; count: int) : array<float4>
 // The directions of every point of every target go to the graphics card in one batch.
 [export]
 def test_cover(var treeS:string; var source:float3; targets:float?; count:int; ds:float; n:int; m:int; keep:int) : string
+	coverBegin(treeS, source, targets, count, ds, n, m)
+	uploadEntries(heldEntries)
+	let flatCount = uploadFlats(heldFlats)
+	var inscope masks <- castCover(heldDirections, length(heldEntries), flatCount)
+	return coverEnd(masks, keep)
+
+// The first half of test_cover, before anything is drawn: the entries that can hide something
+// (heldEntries), the flat surfaces that can (heldFlats), and per target what coverOf prepares
+// (heldCovers), with the directions to test (heldDirections).
+def coverBegin(var treeS: string; source: float3; targets: float?; count: int; ds: float; n, m: int)
 	var inscope scene <- readScene(treeS)
-	var inscope entries: array<Entry>
-	flatten(scene.tree, entries, true)
-	uploadEntries(entries)
-	var inscope flats <- flatsOf(scene.flats, STOPS_MOVE)
-	let flatCount = uploadFlats(flats)
-	var inscope covers: array<Cover>
-	var inscope rays: array<float4>
+	delete heldEntries
+	flatten(scene.tree, heldEntries, true)
+	delete heldFlats
+	heldFlats <- flatsOf(scene.flats, STOPS_MOVE)
+	delete heldCovers
+	delete heldDirections
 	for i in range(count)
 		var target: float4
 		var da = 0.0
 		unsafe
 			target = float4(targets[i * 5], targets[i * 5 + 1], targets[i * 5 + 2], targets[i * 5 + 3])
 			da = targets[i * 5 + 4]
-		var cover <- coverOf(source, target, ds, da, n, m, rays)
-		emplace(covers, cover)
-	var inscope masks <- castCover(rays, length(entries), flatCount)
+		var cover <- coverOf(source, target, ds, da, n, m, heldDirections)
+		emplace(heldCovers, cover)
+
+// The second half of test_cover: the answer, from what each direction of heldDirections met
+// (one bit per height, set where the ray was stopped).
+def coverEnd(masks: array<int>; keep: int) : string
 	// the directions were queued point after point, and the answers come back in that order
 	var next = 0
-	for cover in covers
+	for cover in heldCovers
 		var least = 1.0
 		for point, place in cover.points, count()
 			// what the rays of the point stand for together, and what the blocked ones do
@@ -1211,12 +1254,12 @@ def test_cover(var treeS:string; var source:float3; targets:float?; count:int; d
 			for k in range(point.rays / cover.heights)
 				let mask = masks[next] & ((1 << cover.heights) - 1)
 				let stopped = bitsOf(mask, cover.heights)
-				let end = float3(rays[next * 2].x + rays[next * 2 + 1].x, rays[next * 2].y + rays[next * 2 + 1].y, cover.target.z)
+				let end = float3(heldDirections[next * 2].x + heldDirections[next * 2 + 1].x, heldDirections[next * 2].y + heldDirections[next * 2 + 1].y, cover.target.z)
 				// A ray stands for the part of the cone round it: as wide as the directions are apart,
 				// which is the same for all, as high as the rays of its direction are apart, and less
 				// the steeper it runs, as directions lie closer together towards straight up or down.
-				let low = rays[next * 2].w
-				let high = rays[next * 2 + 1].z
+				let low = heldDirections[next * 2].w
+				let high = heldDirections[next * 2 + 1].z
 				let part = max(high - low, 0.000001) / float(cover.heights)
 				var all = 0.0
 				var gone = 0.0
@@ -1245,13 +1288,13 @@ def test_cover(var treeS:string; var source:float3; targets:float?; count:int; d
 		cover.obstructed = min(least, 1.0)
 	if keep != 0
 		clearCovers()
-		for cover in covers
+		for cover in heldCovers
 			if empty(cover.points)
 				continue
 			addCover(cover.points[cover.best].at, cover.lineA, cover.lineB, float2(cover.target.x, cover.target.y), cover.radius, cover.target.z, cover.top, cover.heights)
 			for run in cover.points[cover.best].runs
 				addRun(float2(run.from.x, run.from.y), float2(run.to.x, run.to.y), run.mask)
-	return sprint_json(covers, false)
+	return sprint_json(heldCovers, false)
 
 // How many of the lowest `count` bits of mask are set.
 def bitsOf(mask: int; count: int) : int
@@ -1615,12 +1658,7 @@ def uploadFloats(texture: uint; width, height: int; var data: array<float4>)
 // top. It stays on texture unit 0 for the draw calls of this call.
 def uploadEntries(entries: array<Entry>)
 	gpuInit()
-	var inscope data: array<float4>
-	for i in entries
-		push(data, float4(i.cell.min.x, i.cell.min.y, i.cell.max.x, i.cell.max.y))
-		push(data, float4(i.obj.r.min.x, i.obj.r.min.y, i.obj.r.max.x, i.obj.r.max.y))
-		push(data, float4(i.obj.t.origin.x, i.obj.t.origin.y, i.obj.t.dir.x, i.obj.t.dir.y))
-		push(data, float4(float(i.obj.dir), i.obj.bottom, i.obj.top, 0.0))
+	var inscope data <- entryData(entries)
 	// a tree without objects still needs a texture to bind
 	if empty(data)
 		resize(data, 4)
@@ -1638,6 +1676,16 @@ def uploadFlats(var data: array<float4>) : int
 	glActiveTexture(GL_TEXTURE6)
 	uploadFloats(flatsTexture, FLAT_PIXELS, length(data) / FLAT_PIXELS, data)
 	return count
+
+// The entries as numbers, four float4 each (see uploadEntries).
+def entryData(entries: array<Entry>) : array<float4>
+	var data: array<float4>
+	for i in entries
+		push(data, float4(i.cell.min.x, i.cell.min.y, i.cell.max.x, i.cell.max.y))
+		push(data, float4(i.obj.r.min.x, i.obj.r.min.y, i.obj.r.max.x, i.obj.r.max.y))
+		push(data, float4(i.obj.t.origin.x, i.obj.t.origin.y, i.obj.t.dir.x, i.obj.t.dir.y))
+		push(data, float4(float(i.obj.dir), i.obj.bottom, i.obj.top, 0.0))
+	return <- data
 
 // Draws once into a target of the given size with the program in use and reads back four
 // bytes per pixel.
@@ -2058,15 +2106,24 @@ def read_lit(dim: double; share: double; var image: uint8?) : int
 	glBindFramebuffer(GL_FRAMEBUFFER, 0u)
 	unsafe
 		glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, addr(data[0]))
+		// the picture comes bottom row first
+		return litOf(addr(data[0]), true, dim, share, image)
+
+// read_lit's work on the pixels of the picture, four bytes each, which begin with its bottom
+// row (`upward`) or with its top row.
+def litOf(data: uint8?; upward: bool; dim: double; share: double; var image: uint8?) : int
+	let width = pictureWidth
+	let height = pictureHeight
 	let least = max(1, int(floor(255.0lf * dim * share + 0.5lf)))
 	let bright = int(floor(255.0lf * (dim + 1.0lf) / 2.0lf + 0.5lf))
 	resize(litLevels, width * height)
 	for y in range(height)
-		// the picture comes bottom row first
-		var from = (height - 1 - y) * width * 4
+		var from = (upward ? height - 1 - y : y) * width * 4
 		var to = y * width
 		for x in range(width)
-			let most = max(max(int(data[from]), int(data[from + 1])), int(data[from + 2]))
+			var most = 0
+			unsafe
+				most = max(max(int(data[from]), int(data[from + 1])), int(data[from + 2]))
 			let lit = most >= least
 			litLevels[to] = uint8(most >= bright ? 2 : (lit ? 1 : 0))
 			unsafe
@@ -2303,3 +2360,69 @@ def iso_lie(tilt: double; var out: float?)
 def iso_shapes(tilt: double; ground: float; tall: float; bodies: float?; bodyCount: int; edges: float?; edgeCount: int; flats: float?; flatCount: int; lights: float?; lightCount: int) : int
 	shapes(tilt, ground, tall, bodies, bodyCount, edges, edgeCount, flats, flatCount, lights, lightCount, resultFloats)
 	return length(resultFloats)
+
+// --- worked out with WebGPU (webgpu_compute.das) ---------------------------------------------------
+
+// Takes the WebGPU device to draw with. The functions below work after this.
+[export]
+def wgpu_use(var device: WGPUDevice)
+	cmpUse(device)
+
+// test, first half: draws what the ray crosses into `into`, one pixel per entry, BATCH_WIDTH a
+// row. Returns how many rows that takes; the caller reads them and hands them to wgpu_test_end.
+// `into` has `room` rows: where the answer takes more, nothing is drawn, and the caller comes
+// again with a texture that has them.
+[export]
+def wgpu_test(var treeS:string; var ta:float3; var tb:float3; var into:WGPUTexture; room:int) : int
+	var inscope scene <- readScene(treeS)
+	delete heldEntries
+	flatten(scene.tree, heldEntries, false)
+	var inscope data <- entryData(heldEntries)
+	cmpEntries(data)
+	return cmpOne(ta, tb - ta, length(heldEntries), into, room)
+
+// test, second half: the answer, from the pixels wgpu_test drew, four bytes each, top row first.
+[export]
+def wgpu_test_end(pixels: uint8?) : string
+	var inscope hits: array<int>
+	resize(hits, length(heldEntries))
+	for i in range(length(hits))
+		unsafe
+			hits[i] = int(pixels[i * 4 + 1]) > 127 ? 2 : (int(pixels[i * 4]) > 127 ? 1 : 0)
+	return hitsJson(heldEntries, hits)
+
+// test_cover, first half: draws what every direction meets into `into`, one pixel each,
+// BATCH_WIDTH a row. Returns how many rows that takes; the caller reads them and hands them to
+// wgpu_test_cover_end. `into` and `room` are as for wgpu_test.
+[export]
+def wgpu_test_cover(var treeS:string; var source:float3; targets:float?; count:int; ds:float; n:int; m:int; var into:WGPUTexture; room:int) : int
+	coverBegin(treeS, source, targets, count, ds, n, m)
+	var inscope data <- entryData(heldEntries)
+	cmpEntries(data)
+	let flatCount = cmpFlats(heldFlats)
+	return cmpCover(heldDirections, length(heldEntries), flatCount, into, room)
+
+// test_cover, second half: the answer, from the pixels wgpu_test_cover drew, four bytes each,
+// top row first.
+[export]
+def wgpu_test_cover_end(pixels: uint8?; keep: int) : string
+	var inscope masks: array<int>
+	resize(masks, length(heldDirections) / 2)
+	for i in range(length(masks))
+		unsafe
+			masks[i] = int(pixels[i * 4]) + int(pixels[i * 4 + 1]) * 256 + int(pixels[i * 4 + 2]) * 65536
+	return coverEnd(masks, keep)
+
+// trace_lights, drawn into `into`, a texture of width by height pixels. It returns before the
+// picture is drawn: reading the texture waits for it.
+[export]
+def wgpu_trace_lights(var treeS:string; lights:float4?; count:int; width:int; height:int; samples:int; bounces:int; smoothing:int; wallHeight:float; fine:int; floor:float; ceiling:float; var into:WGPUTexture) : string
+	return traceInto(treeS, lights, count, width, height, samples, bounces, smoothing, wallHeight, fine, floor, ceiling, into)
+
+// read_lit for a picture wgpu_trace_lights drew: `pixels` holds it, four bytes per pixel, top
+// row first.
+[export]
+def wgpu_read_lit(pixels: uint8?; dim: double; share: double; var image: uint8?) : int
+	if pictureWidth <= 0 || pictureHeight <= 0
+		return 0
+	return litOf(pixels, false, dim, share, image)

@@ -52,6 +52,12 @@ export const NUMBERS = {
  */
 export const VISIONER = { visionerLight: true, visionerSight: true, visionerCover: true };
 
+/**
+ * What the script library draws its ray tests and the picture of the light with. Kept per
+ * browser, since it is the browser and its graphics card that have WebGPU or have not.
+ */
+export const BACKEND = { webgpu: false };
+
 /** The value of a switch or a number. */
 export const value = (key) => game.settings.get(MODULE_ID, key);
 
@@ -78,6 +84,17 @@ export function registerSettings(onChange) {
 			name: `COVERQV.Setting.${key}.Name`,
 			hint: `COVERQV.Setting.${key}.Hint`,
 			scope: 'world',
+			config: true,
+			type: new BooleanField({ initial }),
+			default: initial,
+			onChange: () => onChange(key),
+		});
+	}
+	for (const [key, initial] of Object.entries(BACKEND)) {
+		game.settings.register(MODULE_ID, key, {
+			name: `COVERQV.Setting.${key}.Name`,
+			hint: `COVERQV.Setting.${key}.Hint`,
+			scope: 'client',
 			config: true,
 			type: new BooleanField({ initial }),
 			default: initial,

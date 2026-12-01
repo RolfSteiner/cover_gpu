@@ -50,8 +50,10 @@ if (-not $Daslang) {
 
 $compiler = Join-Path $Daslang 'bin\Release\daslang.exe'
 $openGL = Join-Path $Daslang 'web\output64\lib\liblibDasModuleOpenGL.a'
+# dasWebGPU, installed under the checkout's modules; its archive for a runtime without threads
+$webGPU = Join-Path $Daslang 'modules\dasWebGPU\_wasm_st\liblibDasModuleWebGPU.a'
 $emsdkEnv = Join-Path $Emsdk 'emsdk_env.ps1'
-foreach ($needed in $compiler, $openGL, $emsdkEnv) {
+foreach ($needed in $compiler, $openGL, $webGPU, $emsdkEnv) {
 	if (-not (Test-Path $needed)) { throw "Not found: $needed. See the parameters -Daslang and -Emsdk (Get-Help .\build.ps1)." }
 }
 
@@ -72,14 +74,16 @@ $env:EMSDK_QUIET = '1'
 $build = Join-Path $root 'build'
 New-Item -ItemType Directory -Force $build | Out-Null
 
-# What the linker is told: the OpenGL module, WebGL 2 with the whole of ES 3, and the parts of
-# emscripten's runtime the wrapper calls.
+# What the linker is told: the OpenGL module, WebGL 2 with the whole of ES 3, the WebGPU module
+# with emscripten's port of WebGPU, and the parts of emscripten's runtime the wrapper calls.
 $linker = @(
 	($openGL -replace '\\', '/'),
+	($webGPU -replace '\\', '/'),
+	'--use-port=emdawnwebgpu',
 	'-sMAX_WEBGL_VERSION=2',
 	'-sFULL_ES3=1',
 	'-sGL_ENABLE_GET_PROC_ADDRESS=1',
-	'-sEXPORTED_RUNTIME_METHODS=UTF8ToString,stringToUTF8,lengthBytesUTF8,HEAPU8,HEAP32,HEAPF32,HEAPF64,GL',
+	'-sEXPORTED_RUNTIME_METHODS=UTF8ToString,stringToUTF8,lengthBytesUTF8,HEAPU8,HEAP32,HEAPF32,HEAPF64,GL,WebGPU',
 	'-sMIN_NODE_VERSION=220000'
 ) -join ' '
 
