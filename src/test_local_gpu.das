@@ -1046,6 +1046,12 @@ def cpu_test(var treeS:string; var ta:float3; var tb:float3) : string
 	cpuOne(ta, tb - ta, data, length(entries), hits)
 	return hitsJson(entries, hits)
 
+// How much the picture of the light gives the graphics card to do in one piece: pixels times
+// paths times bounces (see stripRows). For trying out; what it starts as is what is meant.
+[export]
+def strip_work(work: float)
+	stripWork = max(work, 1.0)
+
 // How many times a scene was read from its text since the library was loaded.
 [export]
 def scenes_read : int
@@ -1883,9 +1889,22 @@ def tracePicture(area: AABB; var walls: array<float4>; wallCount: int; var light
 		// quarter of the paths in all, and the light would come out in spots where it is neither
 		// dim nor smoothed far; with twice as many it is as even as at the full size, at half the
 		// paths.
-		glUniform1i(glGetUniformLocation(bounceProgram, "u_samples"), clamp(samples * 2, 1, 1024))
+		let paths = clamp(samples * 2, 1, 1024)
+		glUniform1i(glGetUniformLocation(bounceProgram, "u_samples"), paths)
 		glUniform1i(glGetUniformLocation(bounceProgram, "u_bounces"), clamp(bounces, 0, 16))
-		glDrawArrays(GL_TRIANGLES, 0, 3)
+		// In strips where the picture asks much (see stripRows), each handed to the card by itself.
+		let rows = stripRows(heldWidth, heldHeight, paths, clamp(bounces, 0, 16))
+		if rows < heldHeight
+			glEnable(GL_SCISSOR_TEST)
+			var row = 0
+			while row < heldHeight
+				glScissor(0, row, heldWidth, rows)
+				glDrawArrays(GL_TRIANGLES, 0, 3)
+				glFlush()
+				row += rows
+			glDisable(GL_SCISSOR_TEST)
+		else
+			glDrawArrays(GL_TRIANGLES, 0, 3)
 		lightProgram(smoothProgram, area, wallCount, lightCount, flatCount, floorCount, heldWidth, heldHeight, floor)
 		glUniform1i(glGetUniformLocation(smoothProgram, "u_picture"), 5)
 		// A picture that is not to be smoothed is left as it is, its dim light too. Otherwise: the

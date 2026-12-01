@@ -117,6 +117,9 @@ export class PathTracedLighting {
 	/** What the picture was traced from, as text: it is traced again when this changes. */
 	#inputs = '';
 
+	/** True once the user was told that the browser has taken the graphics card from the library. */
+	#toldLost = false;
+
 	/**
 	 * `{ count, walls, ms, error, traced, draft, lights }` of the last picture, or null while
 	 * switched off; `lights` says of each traced source where it is (`x`, `y`), how high (`z`),
@@ -374,6 +377,11 @@ export class PathTracedLighting {
 			info.traced = true;
 		} catch (error) {
 			info.error = errorText(error);
+			// without its graphics card the library draws no light until the page is loaded again
+			if (this.#cover.lost && !this.#toldLost) {
+				this.#toldLost = true;
+				ui.notifications?.error?.(game.i18n.localize('COVERQV.CardLost'), { permanent: true });
+			}
 		}
 		info.ms = performance.now() - started;
 		this.#info = info;

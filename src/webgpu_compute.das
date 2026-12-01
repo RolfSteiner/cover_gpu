@@ -66,7 +66,7 @@ struct U \{
 	floor: f32,
 	far: f32,
 	z: f32,
-	pad: f32,
+	row: i32,
 \}
 @group(0) @binding(0) var<uniform> u: U;
 struct Numbers \{
@@ -801,11 +801,14 @@ fn shade(pos: vec4f) -> vec4f \{
 "
 
 let private MAIN = "
-// one pixel of the result: what `shade` says of it, the middle of the pixel being its place
+// one pixel of the result: what `shade` says of it, the middle of the pixel being its place.
+// The rows worked on begin at u.row (see runRows).
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) \{
-	if (f32(id.x) >= u.size.x || f32(id.y) >= u.size.y) \{ return; \}
-	textureStore(t_result, vec2i(id.xy), shade(vec4f(f32(id.x) + 0.5, f32(id.y) + 0.5, 0.0, 1.0)));
+	let x = i32(id.x);
+	let y = i32(id.y) + u.row;
+	if (f32(x) >= u.size.x || f32(y) >= u.size.y) \{ return; \}
+	textureStore(t_result, vec2i(x, y), shade(vec4f(f32(x) + 0.5, f32(y) + 0.5, 0.0, 1.0)));
 \}
 "
 
@@ -831,7 +834,7 @@ struct private Uniforms
 	floor: float
 	far: float
 	z: float
-	pad: float
+	row: int
 
 // A storage buffer and how many bytes it has room for.
 struct private Numbers
@@ -961,7 +964,26 @@ def cmpUse(var given: WGPUDevice)
 
 // Records one step: a shader run for the first `width` by `height` pixels of `into`, which it
 // writes, with `picture` as the picture it reads. It runs when send hands it to the device.
+// How many rows of a picture are worked out in one piece, where every pixel follows `paths`
+// paths of up to `bounces` steps. A graphics card that is kept busy by one piece of work for
+// longer than the system allows it is taken away from the page, and with it everything drawn
+// (in Windows after two seconds). So a picture that asks much is handed over in strips. A
+// strip is not done before its slowest pixel is, however few pixels it has, so many thin
+// strips take far longer than the picture in one piece: the strips are as large as leaves
+// them a third of a second each on a fast card (stripWork, in pixels times paths times
+// bounces), which a card several times slower still does in time. Whole groups of 8 rows, as
+// the compute shaders work them.
+var stripWork = 1000000000.0
+def stripRows(width, height, paths, bounces: int) : int
+	let each = float(max(width, 1)) * float(max(paths, 1)) * float(max(bounces, 1))
+	return clamp(int(min(stripWork / each, 100000.0)) / 8 * 8, 8, max((height + 7) / 8 * 8, 8))
+
 def private run(var pipeline: WGPUComputePipeline; var into: WGPUTextureView; var picture: WGPUTextureView; width, height: int; var told: Uniforms)
+	told.row = 0
+	runRows(pipeline, into, picture, width, height, told)
+
+// run for `height` rows of the result, from row told.row on.
+def private runRows(var pipeline: WGPUComputePipeline; var into: WGPUTextureView; var picture: WGPUTextureView; width, height: int; var told: Uniforms)
 	if used == length(uniforms)
 		push(uniforms, wgpu_create_buffer(device, uint64(typeinfo(sizeof type<Uniforms>)), WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst))
 	unsafe
@@ -1176,7 +1198,15 @@ def cmpPicture(area: float4; var wallData: array<float4>; wallCount: int; var li
 	var first = told
 	if bounces <= 0
 		first.lightCount = 0
-	run(bouncePipeline, kept.view, none.view, heldWidth, heldHeight, first)
+	// in strips, each handed to the device by itself where there is more than one (see stripRows)
+	let rows = stripRows(heldWidth, heldHeight, first.samples, first.bounces)
+	var row = 0
+	while row < heldHeight
+		first.row = row
+		runRows(bouncePipeline, kept.view, none.view, heldWidth, min(rows, heldHeight - row), first)
+		if rows < heldHeight
+			send()
+		row += rows
 	if bounces > 0
 		let runs = clamp(smoothing, 0, MOST_SMOOTHING) - 1
 		let far = runs + DIM_SMOOTHING

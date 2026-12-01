@@ -47,6 +47,11 @@ if (typeof document === 'undefined') throw new Error('test_local_gpu: needs a br
 const canvas = document.createElement('canvas');
 const gl = canvas.getContext('webgl2', { antialias: false, depth: false, stencil: false, preserveDrawingBuffer: true });
 if (!gl) throw new Error('test_local_gpu: this browser has no WebGL 2');
+// A browser takes a context away when it has to, as when the graphics card is given more than
+// it gets done in the time the system allows it. What was drawn with it is gone then, and
+// nothing more is drawn.
+let glLost = false;
+canvas.addEventListener('webglcontextlost', () => { glLost = true; });
 M.GL.makeContextCurrent(M.GL.registerContext(gl, { majorVersion: 2, minorVersion: 0 }));
 
 // The build keeps 8-byte pointers: a pointer passed to or returned from a script export
@@ -144,6 +149,18 @@ let onWebGPU = false;
 /** True while the ray test, and the cover test, are worked out by the script itself, without the graphics card. */
 let cpuRay = false;
 let cpuCover = false;
+
+/** Why the WebGPU device was lost, once it has been; empty until then. */
+let deviceLost = '';
+
+/** Says which of the two the script cannot draw with any more, of the one in use: 'webgl', 'webgpu', or ''. */
+const lostNow = () => (onWebGPU ? (deviceLost ? 'webgpu' : '') : (glLost ? 'webgl' : ''));
+
+/** Throws when the graphics card cannot be drawn with any more. */
+function needCard() {
+	const lost = lostNow();
+	if (lost) throw new Error(`test_local_gpu: the browser has taken ${lost === 'webgl' ? 'the WebGL context' : `the WebGPU device (${deviceLost})`} away, and nothing can be drawn until the page is loaded again`);
+}
 
 /** What the device has reported since the last call, which the next call throws. */
 let deviceError = '';
@@ -281,6 +298,7 @@ export const cover = {
 			// Reclaims the script memory of the previous call, whose result was copied out below.
 			M._test_local_gpu_lib_collect(ctx);
 			fresh();
+			if (!cpuRay) needCard();
 			const result = cpuRay
 				? M._test_local_gpu_lib_cpu_test(ctx, BigInt(pTree), BigInt(pA), BigInt(pB))
 				: onWebGPU
@@ -410,6 +428,7 @@ export const cover = {
 	 *   walls that act on light, and how many triangles of surfaces that stop light took part
 	 */
 	traceLights(treeJson, lights, picture) {
+		needCard();
 		const { width = 0, height = 0, samples = 0, bounces = 0, smoothing = 3, wallHeight = 0, antialias = 1, floor = 0, ceiling = Infinity } = picture || {};
 		const shown = onWebGPU ? wgpu.picture.canvas : canvas;
 		if (width > 0 && height > 0 && (shown.width !== width || shown.height !== height)) {
@@ -466,6 +485,7 @@ export const cover = {
 				deviceError ||= event.error?.message ?? String(event.error);
 				console.error('test_local_gpu: WebGPU', event.error);
 			});
+			device.lost.then((info) => { deviceLost = info?.message || info?.reason || 'lost'; });
 			const plain = document.createElement('canvas');
 			call(M._test_local_gpu_lib_wgpu_use, BigInt(M.WebGPU.importJsDevice(device, 0n)));
 			wgpu = { device, picture: webgpuCanvas(device, 16, 16), answers: webgpuCanvas(device, BATCH, 64),
@@ -485,9 +505,24 @@ export const cover = {
 	coverOnCPU(on = true) {
 		cpuCover = Boolean(on);
 	},
+	/**
+	 * How much the picture of the light gives the graphics card to do in one piece, as pixels
+	 * times paths times bounces: what asks more is drawn in strips. For trying out.
+	 */
+	stripWork(work) {
+		M._test_local_gpu_lib_strip_work(ctx, work);
+	},
 	/** How many times the script has read a scene from its text; it keeps the last one. */
 	get scenesRead() {
 		return M._test_local_gpu_lib_scenes_read(ctx);
+	},
+	/**
+	 * Which of WebGL and WebGPU the browser has taken away, of the one in use: 'webgl',
+	 * 'webgpu', or '' while it can be drawn with. The picture of the light, and a ray test or a
+	 * cover test that goes by the graphics card, throw from then on.
+	 */
+	get lost() {
+		return lostNow();
 	},
 	/** Has everything work with WebGL again. */
 	useWebGL() {
@@ -507,6 +542,7 @@ export const cover = {
 	 *   pixel (red, green, blue, 255), row after row, starting with the BOTTOM row of the picture
 	 */
 	readPicture() {
+		needCard();
 		if (onWebGPU) {
 			const { width, height } = wgpu.picture.canvas;
 			const rows = pixelsOf(wgpu.picture, width, height);
@@ -579,6 +615,7 @@ export const cover = {
 		const pTargets = floats(targets.flatMap(([x, y, z, top = z, diameter = targetDiameter]) => [x, y, z, top, diameter]));
 		try {
 			M._test_local_gpu_lib_collect(ctx);
+			if (!cpuCover) needCard();
 			const result = cpuCover
 				? call(M._test_local_gpu_lib_cpu_test_cover, BigInt(pTree), pSource, pTargets, targets.length, sourceDiameter, points, heights, keep ? 1 : 0)
 				: onWebGPU
@@ -604,6 +641,7 @@ export const cover = {
 	 *   elsewhere; null while there is no picture
 	 */
 	litMap(dimLevel, share) {
+		needCard();
 		const { width, height } = onWebGPU ? wgpu.picture.canvas : canvas;
 		if (!(width > 0 && height > 0)) return null;
 		fresh();

@@ -143,6 +143,17 @@ in a storage buffer; a ray goes from cell to cell and looks at the walls listed 
 has met what stops it, where WebGL goes through every wall for every ray. What a ray meets is
 the same.
 
+A browser takes the WebGL context or the WebGPU device away from a page that keeps the
+graphics card busy with one piece of work for longer than the system allows, in Windows two
+seconds, and the light is gone with it. So a picture that asks much (many paths, many bounces,
+a wide picture) is handed to the card in strips, with either way of working. A strip is not
+done before its slowest pixel is, so the strips are few and large: about a third of a second
+each on a fast card. `test/heavy.html` draws pictures up to every setting at its greatest and
+checks that nothing is lost; on the scene this was found on, such a picture takes 10 seconds
+with WebGPU and 21 with WebGL, during which the page stands still. Should a context be lost
+all the same, the wrapper says so (`cover.lost`, and what needs the card throws), and the
+module tells the user to load the page again.
+
 Not on WebGPU: `testRadAdaptive` and `testLightAdaptive` of the wrapper, which the module does
 not use, and the 3D view, which draws with a WebGL context of its own.
 

@@ -1,0 +1,95 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Heavy settings</title>
+<body style="margin:0;background:#1b1b1b;color:#ddd;font:13px monospace">
+<pre id="out" style="margin:0;padding:8px">running</pre>
+<script type="module">
+// The picture of the light with settings that ask a great deal of the graphics card: whether
+// the browser leaves the library its WebGL context and its WebGPU device, and how long a
+// picture takes. A browser takes them away when one piece of work keeps the card busy for
+// longer than the system allows, so the library has to hand the work over in pieces.
+//
+// The outcome is on the page and in window.report; `ok` is true when every picture was drawn
+// and nothing was lost. With `?most=<seconds>` after the address a picture expected to take
+// longer than that is left out (30 if left out): each is expected to take as many times as long
+// as the one before as it has more pixels, paths and bounces.
+const out = document.getElementById('out');
+const report = { stage: 'loading', ok: false, pictures: [] };
+window.report = report;
+const show = () => { out.textContent = JSON.stringify(report, null, 1); };
+try {
+	const gpu = (await import(`/module/lib/test_local_gpu_api.js?v=${Date.now()}`)).cover;
+	// the test map, or with `?scene=<address>` a scene written down from a game: a JSON object
+	// with `tree` (the text traceLights takes), `lights` and `picture` as the module handed them over
+	const asked = new URLSearchParams(location.search).get('scene');
+	let json;
+	let lamps;
+	let rest = { smoothing: 3, antialias: 4, wallHeight: 200, floor: 0, ceiling: 240 };
+	let shape = 0.75;
+	if (asked) {
+		const scene = await (await fetch(asked)).json();
+		json = scene.tree;
+		lamps = scene.lights;
+		const { width, height, samples, bounces, ...others } = scene.picture;
+		rest = others;
+		shape = height / width;
+	} else {
+		const tree = await (await fetch('/test/data/walls.json')).json();
+		let k = 0;
+		for (const node of tree.nodes) for (const o of node.objects) o.w = { move: 20, ...(k++ % 5 < 2 ? { metallicLeft: 1, smoothnessLeft: 1, metallicRight: 1, smoothnessRight: 1 } : {}) };
+		json = JSON.stringify(tree);
+		lamps = [{ x: 4300, y: 3300, z: 80, radius: 2500, bright: 600 }, { x: 2100, y: 1800, z: 80, radius: 900, bright: 450 }];
+	}
+	const most = (Number(new URLSearchParams(location.search).get('most')) || 30) * 1000;
+	const steps = [[1024, 32, 2], [1024, 1024, 2], [1024, 1024, 16], [2048, 1024, 16], [4096, 1024, 16]];
+	const modes = { webgl: () => gpu.useWebGL(), webgpu: () => gpu.useWebGPU() };
+	report.stage = 'pictures';
+	let ok = true;
+	for (const [mode, use] of Object.entries(modes)) {
+		if (!(await use())) { if (mode === 'webgpu') { report.noWebGPU = true; continue; } }
+		// once unmeasured: the first picture of a kind waits for its shaders
+		gpu.traceLights(json, lamps, { ...rest, width: 256, height: Math.round(256 * shape), samples: 8, bounces: 2 });
+		gpu.readPicture();
+		let before = null;
+		for (const [width, samples, bounces] of steps) {
+			const row = { mode, width, samples, bounces };
+			const weight = width * width * samples * bounces;
+			const expected = before ? before.ms * weight / before.weight : 0;
+			if (expected > most) {
+				row.leftOut = `expected ${Math.round(expected / 1000)} s`;
+				report.pictures.push(row);
+				continue;
+			}
+			try {
+				const started = performance.now();
+				gpu.traceLights(json, lamps, { ...rest, width, height: Math.round(width * shape), samples, bounces });
+				const picture = gpu.readPicture();
+				row.ms = Math.round(performance.now() - started);
+				let lit = 0;
+				for (let i = 0; i < picture.data.length; i += 16) if (picture.data[i] + picture.data[i + 1] + picture.data[i + 2] > 12) lit++;
+				row.litShare = +(lit / (picture.data.length / 16)).toFixed(3);
+				// a lost context is told of a moment after the call that lost it
+				await new Promise((resolve) => setTimeout(resolve, 300));
+				row.lost = gpu.lost;
+				row.ok = !row.lost && row.litShare > 0.01;
+				before = { ms: Math.max(row.ms, 1), weight };
+			} catch (error) {
+				row.error = String(error.message ?? error);
+				row.lost = gpu.lost;
+				row.ok = false;
+			}
+			ok &&= row.ok;
+			report.pictures.push(row);
+			show();
+			if (!row.ok) break;
+			await new Promise((resolve) => setTimeout(resolve, 50));
+		}
+	}
+	report.ok = ok;
+	report.stage = 'done';
+} catch (error) {
+	report.error = String(error && error.stack ? error.stack : error);
+}
+show();
+window.done = true;
+</script>
