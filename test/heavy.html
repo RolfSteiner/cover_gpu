@@ -5,9 +5,9 @@
 <pre id="out" style="margin:0;padding:8px">running</pre>
 <script type="module">
 // The picture of the light with settings that ask a great deal of the graphics card: whether
-// the browser leaves the library its WebGL context and its WebGPU device, and how long a
-// picture takes. A browser takes them away when one piece of work keeps the card busy for
-// longer than the system allows, so the library has to hand the work over in pieces.
+// the browser leaves the library its WebGPU device, and how long a picture takes. A browser
+// takes the device away when one piece of work keeps the card busy for longer than the system
+// allows, so the library has to hand the work over in pieces.
 //
 // The outcome is on the page and in window.report; `ok` is true when every picture was drawn
 // and nothing was lost. With `?most=<seconds>` after the address a picture expected to take
@@ -42,11 +42,10 @@ try {
 	}
 	const most = (Number(new URLSearchParams(location.search).get('most')) || 30) * 1000;
 	const steps = [[1024, 32, 2], [1024, 1024, 2], [1024, 1024, 16], [2048, 1024, 16], [4096, 1024, 16]];
-	const modes = { webgl: () => gpu.useWebGL(), webgpu: () => gpu.useWebGPU() };
 	report.stage = 'pictures';
 	let ok = true;
-	for (const [mode, use] of Object.entries(modes)) {
-		if (!(await use())) { if (mode === 'webgpu') { report.noWebGPU = true; continue; } }
+	{
+		const mode = 'webgpu';
 		// once unmeasured: the first picture of a kind waits for its shaders
 		gpu.traceLights(json, lamps, { ...rest, width: 256, height: Math.round(256 * shape), samples: 8, bounces: 2 });
 		gpu.readPicture();

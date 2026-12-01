@@ -80,10 +80,6 @@
 				"Name": "PF2E Visioner: lines of sight",
 				"Hint": "Where PF2E Visioner is active, a token also has a line of sight to another when it sees it over or under the walls between them, by the heights of the walls and of the two tokens, or by way of mirrors (mirrors count while the light is path traced)."
 			},
-			"webgpu": {
-				"Name": "Draw with WebGPU",
-				"Hint": "The ray tests, the cover test and the path traced light are worked out by the graphics card with WebGPU instead of WebGL 2. The results are the same; the path traced light is faster, the more so the more walls a scene has. For this browser only; a browser without WebGPU keeps to WebGL."
-			},
 			"visionerCover": {
 				"Name": "PF2E Visioner: cover from walls",
 				"Hint": "Where PF2E Visioner is active, how much of a target walls hide is worked out by this module: the share of the cone of lines of sight to the target that the walls and floors that stop movement cut off, as the view shows it for the selected token (looked at from across the attacker, at the height it looks from, from the place with the best view). Visioner turns the share into cover by its own thresholds, and still adds cover from creatures and its own overrides."
@@ -99,7 +95,6 @@
 		},
 		"NoLibWrapper": "Cover: Quadtree View needs the module libWrapper to be active. Without it, light thrown back by walls and mirrors do not count for what tokens see, and PF2E Visioner is not hooked in.",
 		"No3D": "The 3D view needs WebGL 2, which this browser would not give it.",
-		"CardLost": "Cover: Quadtree View has lost its graphics context: the browser took it away, as it does when the graphics card is kept busy for too long. The path traced light is gone until the page is reloaded (F5). If it happens again, lower the paths, bounces or width of the light picture.",
-		"NoWebGPU": "Cover: Quadtree View is set to draw with WebGPU, but this browser gives no WebGPU device. WebGL stays in use."
+		"CardLost": "Cover: Quadtree View has lost its graphics context: the browser took it away, as it does when the graphics card is kept busy for too long. The path traced light is gone until the page is reloaded (F5). If it happens again, lower the paths, bounces or width of the light picture."
 	}
 }

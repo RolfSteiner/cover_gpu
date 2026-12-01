@@ -438,7 +438,7 @@ export class PathTracedLighting {
 	#show() {
 		const canvasElement = this.#cover.canvas;
 		const base = this.#texture?.baseTexture;
-		// a texture is made for one canvas (the library has one for WebGL and one for WebGPU) and
+		// a texture is made for one canvas (the library's) and
 		// for one size of picture
 		if (!base || base.resource?.source !== canvasElement || base.realWidth !== canvasElement.width || base.realHeight !== canvasElement.height) {
 			const texture = new PIXI.Texture(new PIXI.BaseTexture(canvasElement, { scaleMode: PIXI.SCALE_MODES.LINEAR }));

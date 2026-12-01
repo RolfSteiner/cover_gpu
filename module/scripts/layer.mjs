@@ -329,32 +329,12 @@ export class CoverViewLayer extends InteractionLayer {
 				this.#applyPerspective();
 				// what tokens see over walls is known from here on
 				if (canvas.ready) canvas.perception?.update({ refreshVision: true });
-				return this.#chooseBackend();
 			})
 			.catch((error) => {
 				console.error(error);
 				ui.notifications.error(game.i18n.format('COVERQV.LoadFailed', { error: errorText(error) }), { permanent: true });
 			});
 		return this.#loading;
-	}
-
-	/**
-	 * Has the library draw with what the setting `webgpu` says: WebGPU, or WebGL 2. Where the
-	 * browser gives no WebGPU, WebGL stays in use and the user is told.
-	 * @returns {Promise<void>}
-	 */
-	async #chooseBackend() {
-		if (!value('webgpu')) {
-			this.#cover.useWebGL();
-			return;
-		}
-		let given = false;
-		try {
-			given = await this.#cover.useWebGPU();
-		} catch (error) {
-			console.error(error);
-		}
-		if (!given) ui.notifications?.warn?.(game.i18n.localize('COVERQV.NoWebGPU'));
 	}
 
 	/**
@@ -1269,18 +1249,6 @@ export class CoverViewLayer extends InteractionLayer {
 			// the light on the floors of the other levels is traced for the view in perspective only
 			this.refreshTree();
 			this.#redraw();
-			return;
-		}
-		if (key === 'webgpu') {
-			if (!this.#cover) return;
-			// everything that was drawn is drawn again, with the other
-			this.#chooseBackend().then(() => {
-				this.#shares.clear();
-				for (const ray of this.#rays) this.#runRay(ray);
-				this.#readTokens(true);
-				this.#lighting.optionChanged();
-				this.#redraw();
-			});
 			return;
 		}
 		// either may be the first reason to load the library

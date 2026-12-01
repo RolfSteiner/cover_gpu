@@ -1,16 +1,16 @@
 // JavaScript wrapper over test_local_gpu_lib.wasm (src/test_local_gpu.das built with
 // `daslang -lib`): tests of rays against the walls of a map, a cover test and a path tracer
-// for the map's light, with the ray tests run on the graphics card through WebGL 2; and, worked
+// for the map's light, with the ray tests run on the graphics card through WebGPU; and, worked
 // out by the script without the graphics card, single lines of sight and what is seen in
 // mirrors, the scene in perspective, and the outlines of the scene looked at from the side.
 //
 // This file works nothing out. It puts what a caller says into the memory of the script, calls
 // the script, and hands back what the script answers.
 //
-// The ray tests and the picture of the light are drawn with WebGL 2, or, after
-// `await cover.useWebGPU()`, worked out with WebGPU, in compute shaders. The answers are the
-// same, and every call still answers at once: what WebGPU has drawn is read off a canvas, which
-// waits for it.
+// The graphics card works through WebGPU, in compute shaders. A WebGPU program cannot wait for
+// what it has worked out, and every call here answers at once all the same: the answer is
+// written into the texture of a canvas, and the canvas is read by drawing it onto a plain one,
+// which waits.
 //
 //   import { cover } from './test_local_gpu_api.js';
 //   const { boxHits, wallHits } = cover.test(treeJson, [0, 0, 0], [6000, 4600, 0]);
@@ -27,8 +27,9 @@
 //    sets off on it and goes up does not pass through it. With `noFloor`: 1 it stops what it
 //    stops, but is never a floor `traceLights` shows the light on.
 //
-// It works in a browser only: Node has no WebGL. The wasm library loads while this module is
-// imported (top-level await), so `cover` is ready to call as soon as the import has finished.
+// It works in a browser that has WebGPU only. The wasm library loads and the device is asked
+// for while this module is imported (top-level await), so `cover` is ready to call as soon as
+// the import has finished; the import fails where the browser gives no device.
 //
 // A page that has to be sure of a fresh copy of the library loads this file under an address of
 // its own, with something after a "?" (as the Foundry module does). Whatever follows the "?" is
@@ -39,20 +40,7 @@ const { default: createModule } = await import(`./test_local_gpu_lib.mjs${asked}
 
 const M = await createModule({ locateFile: (file) => new URL(file, import.meta.url).href.split('?')[0] + asked });
 
-// The script cannot create a WebGL context itself, so one is made here and handed to the
-// module's GL layer. For its results the script draws into targets of its own and reads them
-// back; the canvas itself only ever holds the picture `testLightAdaptive` can draw (see there),
-// and is kept between calls so that a page can show it.
-if (typeof document === 'undefined') throw new Error('test_local_gpu: needs a browser (WebGL 2)');
-const canvas = document.createElement('canvas');
-const gl = canvas.getContext('webgl2', { antialias: false, depth: false, stencil: false, preserveDrawingBuffer: true });
-if (!gl) throw new Error('test_local_gpu: this browser has no WebGL 2');
-// A browser takes a context away when it has to, as when the graphics card is given more than
-// it gets done in the time the system allows it. What was drawn with it is gone then, and
-// nothing more is drawn.
-let glLost = false;
-canvas.addEventListener('webglcontextlost', () => { glLost = true; });
-M.GL.makeContextCurrent(M.GL.registerContext(gl, { majorVersion: 2, minorVersion: 0 }));
+if (typeof document === 'undefined') throw new Error('test_local_gpu: needs a browser (WebGPU)');
 
 // The build keeps 8-byte pointers: a pointer passed to or returned from a script export
 // is a BigInt, while _malloc and the string helpers work with plain numbers.
@@ -132,34 +120,25 @@ function call(exported, ...given) {
 	return result;
 }
 
-// --- WebGPU -------------------------------------------------------------------------------
-// The script works with a device this file makes, and writes textures of two canvases of this file:
-// one for the picture of the light, which a page can show, and one for the answers of the ray
-// tests, which are numbers written as pixels. A canvas is read by drawing it onto a plain one.
+// --- the graphics card ---------------------------------------------------------------------
+// The script works with a device this file asks the browser for, and writes textures of two
+// canvases of this file: one for the picture of the light, which a page can show, and one for
+// the answers of the ray tests, which are numbers written as pixels. A canvas is read by
+// drawing it onto a plain one.
 
 /** How many pixels a row of answers has (BATCH_WIDTH of the script). */
 const BATCH = 1024;
 
-/** Null until `useWebGPU` has run: `{ device, picture, answers, reader }`, the two canvases each with its context. */
-let wgpu = null;
-
-/** True while the script draws with WebGPU. */
-let onWebGPU = false;
-
-/** True while the ray test, and the cover test, are worked out by the script itself, without the graphics card. */
-let cpuRay = false;
-let cpuCover = false;
-
 /** Why the WebGPU device was lost, once it has been; empty until then. */
 let deviceLost = '';
 
-/** Says which of the two the script cannot draw with any more, of the one in use: 'webgl', 'webgpu', or ''. */
-const lostNow = () => (onWebGPU ? (deviceLost ? 'webgpu' : '') : (glLost ? 'webgl' : ''));
-
-/** Throws when the graphics card cannot be drawn with any more. */
+/**
+ * Throws when the browser has taken the device away: as when the graphics card is given more
+ * than it gets done in the time the system allows it. What was drawn is gone then, and nothing
+ * more is.
+ */
 function needCard() {
-	const lost = lostNow();
-	if (lost) throw new Error(`test_local_gpu: the browser has taken ${lost === 'webgl' ? 'the WebGL context' : `the WebGPU device (${deviceLost})`} away, and nothing can be drawn until the page is loaded again`);
+	if (deviceLost) throw new Error(`test_local_gpu: the browser has taken the WebGPU device away (${deviceLost}), and nothing can be worked out on the graphics card until the page is loaded again`);
 }
 
 /** What the device has reported since the last call, which the next call throws. */
@@ -258,26 +237,22 @@ function parseJsonValues(text) {
 	return values;
 }
 
-// Calls a script export that takes the tree and one point and returns one JSON array.
-function callWithPoint(exported, treeJson, point) {
-	const pTree = allocString(treeJson);
-	const pPoint = allocFloat3(point);
-	try {
-		// Reclaims the script memory of the previous call, whose result was copied out below.
-		M._test_local_gpu_lib_collect(ctx);
-		const result = exported(ctx, BigInt(pTree), BigInt(pPoint));
-		const error = M._test_local_gpu_lib_last_error(ctx);
-		if (error) throw new Error(`test_local_gpu: ${readString(error)}`);
-		const values = parseJsonValues(readString(result));
-		if (values.length !== 1) {
-			throw new Error(`test_local_gpu: expected one result array from the script, got ${values.length}`);
-		}
-		return values[0];
-	} finally {
-		M._free(pTree);
-		M._free(pPoint);
-	}
-}
+const adapter = await globalThis.navigator?.gpu?.requestAdapter();
+const device = await adapter?.requestDevice();
+if (!device) throw new Error('test_local_gpu: this browser gives no WebGPU device');
+device.addEventListener('uncapturederror', (event) => {
+	deviceError ||= event.error?.message ?? String(event.error);
+	console.error('test_local_gpu: WebGPU', event.error);
+});
+device.lost.then((info) => { deviceLost = info?.message || info?.reason || 'lost'; });
+call(M._test_local_gpu_lib_use_device, BigInt(M.WebGPU.importJsDevice(device, 0n)));
+
+/** The device, the two canvases each with its context, and the plain canvas they are read by. */
+const wgpu = (() => {
+	const plain = document.createElement('canvas');
+	return { device, picture: webgpuCanvas(device, 16, 16), answers: webgpuCanvas(device, BATCH, 64),
+		reader: { canvas: plain, context: plain.getContext('2d', { willReadFrequently: true }) } };
+})();
 
 export const cover = {
 	/**
@@ -298,14 +273,8 @@ export const cover = {
 			// Reclaims the script memory of the previous call, whose result was copied out below.
 			M._test_local_gpu_lib_collect(ctx);
 			fresh();
-			if (!cpuRay) needCard();
-			const result = cpuRay
-				? M._test_local_gpu_lib_cpu_test(ctx, BigInt(pTree), BigInt(pA), BigInt(pB))
-				: onWebGPU
-				? call(M._test_local_gpu_lib_wgpu_test_end, answersOf((into, rows) => call(M._test_local_gpu_lib_wgpu_test, BigInt(pTree), BigInt(pA), BigInt(pB), into, rows)))
-				: M._test_local_gpu_lib_test(ctx, BigInt(pTree), BigInt(pA), BigInt(pB));
-			const error = M._test_local_gpu_lib_last_error(ctx);
-			if (error) throw new Error(`test_local_gpu: ${readString(error)}`);
+			needCard();
+			const result = call(M._test_local_gpu_lib_test_end, answersOf((into, rows) => call(M._test_local_gpu_lib_test, BigInt(pTree), BigInt(pA), BigInt(pB), into, rows)));
 			const values = parseJsonValues(readString(result));
 			if (values.length !== 2) {
 				throw new Error(`test_local_gpu: expected two result arrays from the script, got ${values.length}`);
@@ -316,56 +285,6 @@ export const cover = {
 			M._free(pA);
 			M._free(pB);
 		}
-	},
-	/**
-	 * Finds the walls visible from `point`. It spins a ray around the point in 1 degree steps
-	 * (360 rays); each ray stops at the first wall it meets, and a wall met by several rays
-	 * counts once. Then it takes a closer look where two of the rays it is about to return are
-	 * less than a degree apart: around the middle between them, a degree to either side, it sends
-	 * a ray every 0.05 degrees, and adds the walls those rays find. The look is level, at the
-	 * height of `point`, and takes in the walls that stand at that height.
-	 *
-	 * @param {string} treeJson
-	 * @param {[number, number, number]} point
-	 * @returns {{ origin: {x: number, y: number, z: number}, dir: {x: number, y: number, z: number} }[]}
-	 *   two rays per visible wall, one after the other: each starts at one end of the wall
-	 *   (`origin`) and reaches `point` (`origin + dir`). Where another visible wall hides that
-	 *   end, the ray starts at the end of the visible part of the wall instead.
-	 */
-	testRadAdaptive(treeJson, point) {
-		return callWithPoint(M._test_local_gpu_lib_test_rad_adaptive, treeJson, point);
-	},
-	/**
-	 * Reads `point` as a light source and returns, for every wall its light reaches, the area
-	 * that wall keeps the light from. The walls and rays are the ones `testRadAdaptive` finds.
-	 *
-	 * @param {string} treeJson
-	 * @param {[number, number, number]} point
-	 * @returns {{ wall: object, partly: boolean, rayA: object, rayB: object, area: {x: number, y: number, z: number}[] }[]}
-	 *   per wall: `wall`, the whole wall as `{ origin, dir }`; `partly`, true when another wall
-	 *   hides part of it; `rayA` and `rayB`, the rays from the ends of its lit part to `point`;
-	 *   `area`, the corners of its shadow in drawing order, the far ones well outside the map
-	 *   (empty when `point` sits on the wall)
-	 *
-	 * With `picture`, the call also path traces a picture of the light and leaves it on
-	 * `cover.canvas`: one pixel per place of the tree's root cell, from black (no light) to white,
-	 * counting the light that comes straight from `point` and the light that walls throw back.
-	 * The picture shows the light on a floor at the height of `point`. The call returns when the
-	 * picture is drawn.
-	 *
-	 * @param {{ width: number, height: number, samples: number, bounces: number }} [picture]
-	 *   `width` and `height`: size of the picture in pixels; `samples`: paths followed per pixel
-	 *   (1 to 1024); `bounces`: walls a path may bounce off (0 to 16, 0 shows direct light only)
-	 */
-	testLightAdaptive(treeJson, point, picture) {
-		const { width = 0, height = 0, samples = 0, bounces = 0 } = picture || {};
-		// resizing a canvas clears it, so it is only done when the size changes
-		if (width > 0 && height > 0 && (canvas.width !== width || canvas.height !== height)) {
-			canvas.width = width;
-			canvas.height = height;
-		}
-		return callWithPoint((context, tree, at) => M._test_local_gpu_lib_test_light_adaptive(context, tree, at, width, height, samples, bounces),
-			treeJson, point);
 	},
 	/**
 	 * Path traces a picture of the light of any number of light sources and leaves it on
@@ -412,7 +331,9 @@ export const cover = {
 	 *   `strength`, how much of its color its light has, 0 to 1 (1 if left out; the rest of the
 	 *   light is white). A source whose light reaches nowhere takes no part
 	 * @param {{ width: number, height: number, samples: number, bounces: number, smoothing: number, wallHeight: number }} picture
-	 *   as for `testLightAdaptive`, and `smoothing`: how many times the light the walls throw
+	 *   `width` and `height`: size of the picture in pixels; `samples`: paths followed per pixel
+	 *   (1 to 1024); `bounces`: walls a path may bounce off (0 to 16, 0 shows direct light
+	 *   only); `smoothing`: how many times the light the walls throw
 	 *   back is smoothed to take the noise of path tracing out of it, 0 to 6 (3 if left out;
 	 *   0 leaves the noise in). Smoothing never spreads light through a wall that stands on the
 	 *   floor. `floor`: the height of the ground (0 if left out). `ceiling`: the height below
@@ -430,7 +351,7 @@ export const cover = {
 	traceLights(treeJson, lights, picture) {
 		needCard();
 		const { width = 0, height = 0, samples = 0, bounces = 0, smoothing = 3, wallHeight = 0, antialias = 1, floor = 0, ceiling = Infinity } = picture || {};
-		const shown = onWebGPU ? wgpu.picture.canvas : canvas;
+		const shown = wgpu.picture.canvas;
 		if (width > 0 && height > 0 && (shown.width !== width || shown.height !== height)) {
 			shown.width = width;
 			shown.height = height;
@@ -447,9 +368,8 @@ export const cover = {
 		try {
 			M._test_local_gpu_lib_collect(ctx);
 			const given = [BigInt(pTree), pLights, lights.length, width, height, samples, bounces, smoothing, wallHeight, antialias, floor, Math.min(ceiling, 1e9)];
-			const result = onWebGPU && width > 0 && height > 0
-				? call(M._test_local_gpu_lib_wgpu_trace_lights, ...given, targetOf(wgpu.picture))
-				: call(M._test_local_gpu_lib_trace_lights, ...given);
+			// without a size nothing is drawn, and no texture is asked for
+			const result = call(M._test_local_gpu_lib_trace_lights, ...given, width > 0 && height > 0 ? targetOf(wgpu.picture) : 0n);
 			const values = parseJsonValues(readString(result));
 			if (values.length !== 1) {
 				throw new Error(`test_local_gpu: expected one result from the script, got ${values.length}`);
@@ -459,51 +379,9 @@ export const cover = {
 			M._free(pTree);
 		}
 	},
-	/**
-	 * The canvas `traceLights` draws its picture on; a page may put it into its document. It is
-	 * another canvas for WebGPU than for WebGL (`testLightAdaptive` always draws on WebGL's).
-	 */
+	/** The canvas `traceLights` draws its picture on; a page may put it into its document. */
 	get canvas() {
-		return onWebGPU ? wgpu.picture.canvas : canvas;
-	},
-	/** What the ray tests and the picture of the light are drawn with: 'webgl' or 'webgpu'. */
-	get backend() {
-		return onWebGPU ? 'webgpu' : 'webgl';
-	},
-	/**
-	 * Has `test`, `testCover`, `traceLights`, `litMap` and `readPicture` work with WebGPU from
-	 * now on. `testRadAdaptive` and `testLightAdaptive` stay on WebGL.
-	 * @returns {Promise<boolean>} false where the browser has no WebGPU or gives no device, and
-	 *   WebGL stays in use
-	 */
-	async useWebGPU() {
-		if (!wgpu) {
-			const adapter = await globalThis.navigator?.gpu?.requestAdapter();
-			const device = await adapter?.requestDevice();
-			if (!device) return false;
-			device.addEventListener('uncapturederror', (event) => {
-				deviceError ||= event.error?.message ?? String(event.error);
-				console.error('test_local_gpu: WebGPU', event.error);
-			});
-			device.lost.then((info) => { deviceLost = info?.message || info?.reason || 'lost'; });
-			const plain = document.createElement('canvas');
-			call(M._test_local_gpu_lib_wgpu_use, BigInt(M.WebGPU.importJsDevice(device, 0n)));
-			wgpu = { device, picture: webgpuCanvas(device, 16, 16), answers: webgpuCanvas(device, BATCH, 64),
-				reader: { canvas: plain, context: plain.getContext('2d', { willReadFrequently: true }) } };
-		}
-		onWebGPU = true;
-		return true;
-	},
-	/**
-	 * Has `test` be worked out by the script itself (true) or by the graphics card (false, as
-	 * to begin with), whichever of WebGL and WebGPU is in use. The answers are the same.
-	 */
-	rayOnCPU(on = true) {
-		cpuRay = Boolean(on);
-	},
-	/** The same for `testCover`. With more than a few targets the graphics card is the faster. */
-	coverOnCPU(on = true) {
-		cpuCover = Boolean(on);
+		return wgpu.picture.canvas;
 	},
 	/**
 	 * How much the picture of the light gives the graphics card to do in one piece, as pixels
@@ -517,23 +395,18 @@ export const cover = {
 		return M._test_local_gpu_lib_scenes_read(ctx);
 	},
 	/**
-	 * Which of WebGL and WebGPU the browser has taken away, of the one in use: 'webgl',
-	 * 'webgpu', or '' while it can be drawn with. The picture of the light, and a ray test or a
-	 * cover test that goes by the graphics card, throw from then on.
+	 * 'webgpu' once the browser has taken the device away, '' while it has not. Everything that
+	 * needs the graphics card throws from then on.
 	 */
 	get lost() {
-		return lostNow();
-	},
-	/** Has everything work with WebGL again. */
-	useWebGL() {
-		onWebGPU = false;
+		return deviceLost ? 'webgpu' : '';
 	},
 	/**
-	 * Resolves when everything drawn so far is drawn. With WebGL that is at once; with WebGPU
-	 * `traceLights` returns before its picture is there, and this waits for it without reading it.
+	 * Resolves when everything worked out so far is there: `traceLights` returns before its
+	 * picture is, and this waits for it without reading it.
 	 */
 	async drawn() {
-		if (onWebGPU) await wgpu.device.queue.onSubmittedWorkDone();
+		await wgpu.device.queue.onSubmittedWorkDone();
 	},
 	/**
 	 * The picture that is on `cover.canvas`, as numbers.
@@ -543,17 +416,10 @@ export const cover = {
 	 */
 	readPicture() {
 		needCard();
-		if (onWebGPU) {
-			const { width, height } = wgpu.picture.canvas;
-			const rows = pixelsOf(wgpu.picture, width, height);
-			const data = new Uint8Array(width * height * 4);
-			for (let y = 0; y < height; y++) data.set(rows.subarray(y * width * 4, (y + 1) * width * 4), (height - 1 - y) * width * 4);
-			return { width, height, data };
-		}
-		const { width, height } = canvas;
+		const { width, height } = wgpu.picture.canvas;
+		const rows = pixelsOf(wgpu.picture, width, height);
 		const data = new Uint8Array(width * height * 4);
-		// the script leaves the canvas as what is drawn to and read from
-		gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, data);
+		for (let y = 0; y < height; y++) data.set(rows.subarray(y * width * 4, (y + 1) * width * 4), (height - 1 - y) * width * 4);
 		return { width, height, data };
 	},
 	/**
@@ -615,12 +481,8 @@ export const cover = {
 		const pTargets = floats(targets.flatMap(([x, y, z, top = z, diameter = targetDiameter]) => [x, y, z, top, diameter]));
 		try {
 			M._test_local_gpu_lib_collect(ctx);
-			if (!cpuCover) needCard();
-			const result = cpuCover
-				? call(M._test_local_gpu_lib_cpu_test_cover, BigInt(pTree), pSource, pTargets, targets.length, sourceDiameter, points, heights, keep ? 1 : 0)
-				: onWebGPU
-				? call(M._test_local_gpu_lib_wgpu_test_cover_end, answersOf((into, rows) => call(M._test_local_gpu_lib_wgpu_test_cover, BigInt(pTree), pSource, pTargets, targets.length, sourceDiameter, points, heights, into, rows)), keep ? 1 : 0)
-				: call(M._test_local_gpu_lib_test_cover, BigInt(pTree), pSource, pTargets, targets.length, sourceDiameter, points, heights, keep ? 1 : 0);
+			needCard();
+			const result = call(M._test_local_gpu_lib_test_cover_end, answersOf((into, rows) => call(M._test_local_gpu_lib_test_cover, BigInt(pTree), pSource, pTargets, targets.length, sourceDiameter, points, heights, into, rows)), keep ? 1 : 0);
 			const values = parseJsonValues(readString(result));
 			if (values.length !== 1) {
 				throw new Error(`test_local_gpu: expected one result array from the script, got ${values.length}`);
@@ -642,17 +504,14 @@ export const cover = {
 	 */
 	litMap(dimLevel, share) {
 		needCard();
-		const { width, height } = onWebGPU ? wgpu.picture.canvas : canvas;
+		const { width, height } = wgpu.picture.canvas;
 		if (!(width > 0 && height > 0)) return null;
 		fresh();
 		const ptr = room(width * height * 4);
-		let pixels;
-		if (onWebGPU) {
-			const drawn = pixelsOf(wgpu.picture, width, height);
-			const pDrawn = room(drawn.length);
-			M.HEAPU8.set(drawn, pDrawn);
-			pixels = call(M._test_local_gpu_lib_wgpu_read_lit, BigInt(pDrawn), dimLevel, share, BigInt(ptr));
-		} else pixels = call(M._test_local_gpu_lib_read_lit, dimLevel, share, BigInt(ptr));
+		const drawn = pixelsOf(wgpu.picture, width, height);
+		const pDrawn = room(drawn.length);
+		M.HEAPU8.set(drawn, pDrawn);
+		const pixels = call(M._test_local_gpu_lib_read_lit, BigInt(pDrawn), dimLevel, share, BigInt(ptr));
 		if (pixels !== width * height) return null;
 		return { width, height, image: new Uint8ClampedArray(M.HEAPU8.slice(ptr, ptr + pixels * 4).buffer) };
 	},

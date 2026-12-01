@@ -4,22 +4,19 @@ module webgpu_compute public
 require math
 require webgpu/webgpu_boost
 
-// The ray tests and the picture of the light on WebGPU: what test_local_gpu.das works out with
-// WebGL 2, worked out through a WebGPU device instead, in compute shaders. What each shader
-// does is described at its GLSL twin in test_local_gpu.das, whose fragment shader it is, pixel
-// for pixel; only what differs is said here.
+// The ray tests and the picture of the light, worked out through a WebGPU device in compute
+// shaders. What each shader does is said above it.
 //
 //  - The caller makes the device and hands it over (see cmpUse), and for every result names
 //    the texture to write: a WebGPU program cannot wait for what it worked out, so nothing is
 //    read back here. The result goes to a texture of a canvas, from which the caller reads it.
 //  - A shader runs once per pixel of its result, in groups of 8 by 8 pixels, and writes the
-//    pixel itself (see `main` of COMMON): there is no triangle to draw and nothing to draw into.
-//  - What a shader reads of the map lies in storage buffers, one vec4f after the other, where
-//    WebGL has textures of four floats a pixel: the same numbers in the same order.
-//  - A pixel's place counts from the top left here and from the bottom left in WebGL. The
-//    shaders of the picture turn it over at once (see spot), so that every pixel shows the same
-//    place, follows the same random paths and comes out the same in both.
-//  - Every shader reads one block of numbers (U), the same six buffers and the same picture,
+//    pixel itself (see MAIN).
+//  - What a shader reads of the map lies in storage buffers, one vec4f after the other.
+//  - A pixel's place counts from the top left in WebGPU. The shaders of the picture count
+//    from the bottom left, as the map of the picture is laid out, and turn the place over at
+//    once (see spot).
+//  - Every shader reads one block of numbers (U), the same buffers and the same picture,
 //    whichever of them it uses, so that all of them are set up alike.
 //  - A ray of the picture does not go through every wall. The walls are sorted into a grid of
 //    cells over the map (see gridOf), which the shaders have in a storage buffer, and a ray
@@ -31,19 +28,35 @@ require webgpu/webgpu_boost
 //    (see run and send). Each has a block of numbers of its own, since all the blocks are
 //    written before the first step runs.
 
-// Rays are laid out in rows of this many, as in test_local_gpu.das.
+// Rays are laid out in rows of this many.
 let private BATCH_WIDTH = 1024
 
-// How many pixels a wall, a light source and a flat surface take in the textures.
+// How many vec4f a wall, a light source and a flat surface take in the buffers.
 let private WALL_PIXELS = 4
 let private LIGHT_PIXELS = 4
 let private FLAT_PIXELS = 2
 
-// The runs of smoothing, as in test_local_gpu.das.
+// Step 2 of the picture is asked for at most this many times; each run looks twice as far. The
+// runs are counted in pixels of the picture: the first looks at the pixels next to each one.
+// Step 2 works on a picture of half the size, where that is half a pixel, and bringing the
+// light to the size of the picture (see SHOW) does what that run would: so one run fewer is
+// made than was asked for, each looking as far on the map as it would in the picture.
 let private MOST_SMOOTHING = 6
+
+// After those runs, step 2 is run this many times more for the dim light only (see SMOOTH),
+// each looking twice as far again, and then once more looking near.
 let private DIM_SMOOTHING = 2
+
+// Step 3 takes the light straight from the sources at this many places of a pixel's side at most.
 let private MOST_FINE = 4
 
+// What all shaders share: the entries, the flat surfaces, and the tests of a ray
+// against them. A ray runs from o to o + d.
+//  hitsBox     = the ray crosses a box that stands from heights.x up to heights.y
+//  hitsWall    = the ray, seen from above, crosses the line of a wall, and where: `at` is 0 at
+//                o and 1 at o + d. How high the ray is there, and whether the wall stands at
+//                that height, is left to the caller.
+//  hitsSurface = the ray passes through a flat surface
 let private COMMON = "
 struct U \{
 	area: vec4f,
@@ -128,11 +141,16 @@ fn hitsWall(o: vec3f, d: vec3f, wall: vec4f, at: ptr<function, f32>) -> bool \{
 	return t <= 0.0 && t >= den && s <= 0.0 && s >= den;
 \}
 
+// True for a one-way wall that lets through what crosses it along d. `dir` is the wall's
+// EDGE_DIRECTIONS value: 1 (left) and 2 (right) name the side of the wall from which it does
+// not act, as Edge#orientPoint of Foundry tells the sides apart; 0 acts from both.
 fn letsThrough(d: vec2f, wall: vec4f, dir: f32) -> bool \{
 	let den = d.x * wall.w - d.y * wall.z;
 	return (dir == 1.0 && den > 0.0) || (dir == 2.0 && den < 0.0);
 \}
 
+// 1 when the ray crosses the cell and the box of entry i, 2 when it crosses its wall as well,
+// between the wall's bottom and its top
 fn hitsEntry(o: vec3f, d: vec3f, i: i32, at: ptr<function, f32>) -> i32 \{
 	*at = 0.0;
 	if (!hitsBox(o, d, entriesAt(0, i), vec2f(-BIG, BIG))) \{ return 0; \}
@@ -144,6 +162,8 @@ fn hitsEntry(o: vec3f, d: vec3f, i: i32, at: ptr<function, f32>) -> i32 \{
 	return 1;
 \}
 
+// True when a place on the map lies in a triangle, which is two vec4f of a buffer: its three
+// corners (x and y of the first two, then of the third), then its height.
 fn inTriangle(p: vec2f, one: vec4f, two: vec4f) -> bool \{
 	let ab = one.zw - one.xy;
 	let bc = two.xy - one.zw;
@@ -154,6 +174,10 @@ fn inTriangle(p: vec2f, one: vec4f, two: vec4f) -> bool \{
 	return (s1 >= 0.0 && s2 >= 0.0 && s3 >= 0.0) || (s1 <= 0.0 && s2 <= 0.0 && s3 <= 0.0);
 \}
 
+// True when the ray passes through flat surface i, and where along it. A surface is a triangle
+// lying level, two vec4f of b_surfaces (see inTriangle). A ray that sets off on the surface
+// and goes up does not pass through it, and one that comes up to end on it does, as
+// Scene#testSurfaceCollision of Foundry has it: the surface is the floor of what is above it.
 fn hitsSurface(o: vec3f, d: vec3f, i: i32, at: ptr<function, f32>) -> bool \{
 	*at = 0.0;
 	let one = surfacesAt(0, i);
@@ -170,6 +194,19 @@ fn numbered(n: i32) -> vec4f \{
 \}
 "
 
+// One pixel per direction of test_cover. A direction is a direction on the map, in which the
+// target is seen from a lowest to a highest line of sight; between those two the lines of sight
+// to the target fan out up and down. It is two vec4f of b_rays: where the look sets off (x, y,
+// z) and how steeply the lowest line of sight runs, as an angle up from level; then how far the
+// look runs on the map to reach the target (x, y), how steeply the highest line of sight runs,
+// and how many rays are sent. The rays are spread evenly by angle from the lowest to the
+// highest (the middle of as many equal parts), all from where the look sets off.
+//
+// What is written is one bit per ray, the lowest ray first: set when a wall or a flat surface
+// stops that ray before it reaches the target. A wall stops it when the ray, seen from above,
+// crosses the wall's line, from a side the wall acts from, and is no lower than the wall's
+// bottom and no higher than its top where it crosses. Seen from above the rays of one direction
+// are one and the same, so the walls are gone through once per direction, not once per ray.
 let private COVER = "
 fn shade(pos: vec4f) -> vec4f \{
 	let pixel = vec2i(pos.xy);
@@ -179,6 +216,7 @@ fn shade(pos: vec4f) -> vec4f \{
 	let level = vec3f(two.xy, 0.0);
 	let heights = i32(two.w);
 	let slice = (two.z - one.w) / f32(max(heights, 1));
+	// how far the look runs on the map to the target: a ray's rise over that run is its own
 	let reach = length(two.xy);
 	var mask = 0;
 	for (var i = 0; i < u.count; i++) \{
@@ -204,6 +242,8 @@ fn shade(pos: vec4f) -> vec4f \{
 \}
 "
 
+// One pixel per entry, for a single ray: red when the ray crosses the entry's cell and box,
+// green when it crosses its wall as well.
 let private HITS = "
 fn shade(pos: vec4f) -> vec4f \{
 	let pixel = vec2i(pos.xy);
@@ -215,12 +255,71 @@ fn shade(pos: vec4f) -> vec4f \{
 \}
 "
 
+// The picture of the light: one pixel per place of the map, as bright as the light that gets to
+// the floor there, in the color of that light. The floor is not at one height all over the map.
+// The ground lies level at the height u.floor, and above it there may be floors: triangles
+// lying level, each at a height of its own, two vec4f of b_floors each (see inTriangle). The
+// floor of a place is the highest of the floors over it, and the ground where there is none
+// (see floorAt). So a place under a raised floor shows the light on that floor, not the light
+// on the ground below it, and a place beside it shows the light on the ground. Light arrives
+// straight from the sources, and after bouncing off walls and flat surfaces. A face of a wall
+// scatters light to all sides, mirrors it, or does some of each (see BOUNCE).
+//
+// It is drawn in three steps, each a shader of its own (see cmpPicture). The first two work
+// on a picture of half the width and half the height: the light that is thrown back lies soft
+// on the floor, and a quarter of the pixels is a quarter of the work.
+//  1. BOUNCE finds the light that is thrown back to the floor, by path tracing. It is
+//     noisy: each pixel follows a handful of random paths.
+//  2. SMOOTH takes the noise out by averaging each pixel with pixels around it, several
+//     times over, each time looking twice as far. It never averages across a wall.
+//  3. SHOW brings that light to the size of the picture, adds the light that comes
+//     straight from the sources, which needs no smoothing, and writes the picture.
+//
+// LIGHT is what the three share. A wall is four vec4f of b_walls: its origin and
+// direction on the map, then how it acts on light, the way Foundry's ClockwiseSweepPolygon
+// reads an Edge:
+//  - x, its EDGE_SENSE_TYPES value. A normal wall (20) stops light. A limited wall (10) stops
+//    light that has crossed another limited wall on the same straight run. A proximity wall
+//    (30) lets light through that sets off nearer to it than its threshold, a distance wall
+//    (40) light that sets off farther away. Walls that do nothing to light are not in the list.
+//  - y, its EDGE_DIRECTIONS value (see letsThrough);
+//  - z, its threshold for light in map units; a proximity or distance wall without one acts
+//    as a normal wall;
+// then what its two faces are like: x and y say how metallic and how smooth its left face is,
+// z and w the same for its right face, each from 0 to 1 (see BOUNCE for what they do).
+// Left and right are the sides EDGE_DIRECTIONS names: the left face is the one a wall of
+// direction "left" acts on. Last come its bottom and its top, between which it stops light,
+// and the height up to which its faces throw light back (see BOUNCE).
+// Light on its last run to a place sets off at its source. Along a path, a run is followed
+// from the place it arrives at, and for the thresholds it counts as setting off there. The
+// thresholds, the sides of a one-way wall and the cone of a source go by places on the map,
+// whatever the heights, as they do in Foundry.
+//
+// A flat surface (see hitsSurface) stops light that passes through it.
+//
+// A light source is four vec4f of b_lights:
+//  - x, y, then its reach and the reach of its bright light. Inside the bright reach it is 1
+//    bright, outside as bright as its dim light is (below), and nothing beyond its reach; the
+//    two steps are smoothed as Foundry's lighting shaders do it. A reach of 0 or less marks a
+//    source without an end instead, which is 1 bright next to it and a half at the fourth
+//    value away. How far a place is from a source counts with the difference in height;
+//  - its color, and 1 when walls and surfaces act on it (0: it shines through all of them);
+//  - the direction of the middle of its cone (x, y) and the cosine of half the cone's angle
+//    (below -1: it shines all round), then how much the steps are smoothed, 0 to 1;
+//  - its own radius, which Foundry adds to its distance from a proximity or distance wall
+//    (Edge#applyThreshold), then how much light its dim light is, bright light being 1, then
+//    1 for a source whose light is in the picture only as far as it is thrown back: what
+//    comes straight from it is left out, for someone else to draw; and last its height.
+//
+// All of this is worked out in amounts of light. A pixel holds an amount of light to the power
+// of 1 / GAMMA, the way a screen expects a picture: a pixel half as bright as another then
+// also looks half as bright. More light than the brightest of a source (1) is written as 1.
 let private LIGHT = "
 const GAMMA = 2.2;
 const LIMITED = 10.0;
 const PROXIMITY = 30.0;
 
-// the place of a pixel as WebGL counts it, from the bottom left
+// the place of a pixel counted from the bottom left, as the shaders of the picture count it
 fn spot(pos: vec4f) -> vec2f \{
 	return vec2f(pos.x, u.size.y - pos.y);
 \}
@@ -230,6 +329,7 @@ fn heldAt(p: vec2i, rows: i32) -> vec3f \{
 	return textureLoad(t_picture, vec2i(p.x, rows - 1 - p.y), 0).rgb;
 \}
 
+// how high the floor lies at a place on the map
 fn floorAt(p: vec2f) -> f32 \{
 	var z = u.floor;
 	for (var i = 0; i < u.floorCount; i++) \{
@@ -239,11 +339,14 @@ fn floorAt(p: vec2f) -> f32 \{
 	return z;
 \}
 
+// the place a pixel of the picture shows, on the floor that is there; the picture has its first
+// row at the bottom, the map has it at the top
 fn placeOf(pixel: vec2f) -> vec3f \{
 	let p = vec2f(mix(u.area.x, u.area.z, pixel.x / u.size.x), mix(u.area.w, u.area.y, pixel.y / u.size.y));
 	return vec3f(p, floorAt(p));
 \}
 
+// an amount of light as a pixel holds it, and back
 fn stored(light: vec3f) -> vec3f \{
 	return pow(clamp(light, vec3f(0.0), vec3f(1.0)), vec3f(1.0 / GAMMA));
 \}
@@ -252,6 +355,9 @@ fn unstored(kept: vec3f) -> vec3f \{
 	return pow(kept, vec3f(GAMMA));
 \}
 
+// True when the wall lies between the two places. It is hitsWall with the wall half a map unit
+// longer at both ends: the pixels lie in a grid, so the line between two of them can run
+// exactly through the point where two walls meet, and would count as crossing neither.
 fn parts(a: vec2f, b: vec2f, wall: vec4f) -> bool \{
 	let d = b - a;
 	let w = wall.xy - a;
@@ -269,11 +375,13 @@ fn scramble(seed: u32) -> u32 \{
 	return (w >> 22u) ^ w;
 \}
 
+// the next random number from 0 up to 1
 fn chance(state: ptr<function, u32>) -> f32 \{
 	*state = scramble(*state);
 	return f32(*state >> 8u) / 16777216.0;
 \}
 
+// how far p is from the nearest point of the wall, on the map
 fn offWall(p: vec2f, wall: vec4f) -> f32 \{
 	let v = p - wall.xy;
 	let along = clamp(dot(v, wall.zw) / max(dot(wall.zw, wall.zw), 0.000001), 0.0, 1.0);
@@ -376,6 +484,10 @@ fn listed(place: i32) -> i32 \{
 	return i32(b_grid.data[2 + cells.x * cells.y + place].x);
 \}
 
+// What wall i does to light on the run from o over d: 0 when the run does not cross it, passes
+// under or over it, or the wall lets the light through, 1 when it stops the light, 2 when it
+// is a limited wall. The light set off at `source` on the map, which was `margin` in radius;
+// `forward` is false when the light runs from the end of the run to its start.
 fn meets(o: vec3f, d: vec3f, i: i32, lamp: vec2f, margin: f32, forward: bool, at: ptr<function, f32>, wall: ptr<function, vec4f>) -> i32 \{
 	*wall = wallsAt(0, i);
 	if (!hitsWall(o, d, *wall, at)) \{ return 0; \}
@@ -396,6 +508,7 @@ fn meets(o: vec3f, d: vec3f, i: i32, lamp: vec2f, margin: f32, forward: bool, at
 	return 1;
 \}
 
+// true when the light of a source at `from`, `margin` in radius, gets to `to`
 fn reaches(a: vec3f, b: vec3f, margin: f32) -> bool \{
 	var limited = 0;
 	var w = walkAlong(a.xy, b.xy - a.xy);
@@ -418,6 +531,10 @@ fn reaches(a: vec3f, b: vec3f, margin: f32) -> bool \{
 	return true;
 \}
 
+// The light source k sends straight to a place, and in `toward` the direction from the place
+// to the source. A place on a wall or on a surface has the normal of the face it lies on, and
+// gets nothing from a source behind that face; a place on the open floor has none (all 0), and
+// takes light from wherever it comes. How flat the light falls on a face is left to the caller.
 fn arriving(k: i32, place: vec3f, normal: vec3f, toward: ptr<function, vec3f>) -> vec3f \{
 	let lamp = lightsAt(0, k);
 	let cone = lightsAt(2, k);
@@ -448,20 +565,67 @@ fn arriving(k: i32, place: vec3f, normal: vec3f, toward: ptr<function, vec3f>) -
 \}
 "
 
+// Step 1: the light that is thrown back to each place of the floor. From the pixel's place,
+// u.samples paths set off upwards, in directions spread evenly over the half ball above the
+// floor (the whole fan is turned and tilted by a different amount for each pixel). A path runs
+// to the first wall or flat surface that stops it and collects the light that point gets
+// straight from the sources; then it leaves in a random direction, more likely near the normal
+// of the face, and does the same at the next thing it meets, up to u.bounces times. A path that
+// meets nothing has left for the sky, and one that comes down to the ground ends there.
+//
+// What a face does with light is told by how metallic and how smooth it is, as in the material
+// of a renderer. All faces are of one brightness, BASE.
+//  - A face that is not metallic scatters BASE of its light evenly to all sides, and mirrors
+//    a little: PLAIN of what falls straight on it, and more the flatter the light falls.
+//  - A metallic face scatters nothing and mirrors BASE of its light. Between 0 and 1 a face is
+//    part the one, part the other.
+//  - Smoothness is how sharp the mirror is. A face of smoothness 1 mirrors exactly; less
+//    spreads the mirrored light around the mirrored direction, up to a quarter turn to every
+//    side at 0, which no longer looks like a mirror at all.
+// At a face the path goes on as mirrored or as scattered light, by chance in the shares the
+// two have. The light the point gets straight from the sources counts by both. A flat surface
+// is a face that is neither metallic nor smooth.
+//
+// A source is a point, and a path would have to leave a mirror exactly towards it to find the
+// source in the mirror: the sharper the mirror, the fewer paths do, and the more light each of
+// them brings. A few very bright paths among many dark ones are dots in the picture, which
+// smoothing only spreads into blotches. So what a place sees of a source in a sharp mirror is
+// not left to the paths. A face that spreads its light by less than SOFT counts as sharp:
+//  - The light that comes from a source by one such face straight to the place is worked out
+//    (see imaged): the source is mirrored at the wall, and the place gets its light when the
+//    line from the place to the mirrored source passes the wall, on a part of it that throws
+//    light back, with nothing in the way before or behind. A path that meets such a face first
+//    adds nothing for the mirror there.
+//  - Further along a path, where a source is seen in such a face from another wall or from
+//    another mirror, the face is taken to spread its light by LATER: that light has been
+//    thrown about once already, and how sharp it was is not seen in it.
+//
+// Because the walls have height, the light they throw back thins out by itself with the
+// distance: a lit stretch of wall takes up less of what a place sees the farther away it is. A
+// wall without a top would be lit, and throw light back, as high up as the light of a source
+// carries. So each wall says up to what height its faces throw light back (the third value of
+// its last pixel): above that a path that meets it ends, as if it had left for the sky.
+//
+// A place on the floor takes the light as something standing there would: from all sides alike.
 let private BOUNCE = "
 const TURN = 6.28318530718;
 const HALF_TURN = 3.14159265359;
 const GOLDEN = 0.61803399;
+// how far off a face a path starts again, so that it does not meet the face it just left
 const NUDGE = 0.05;
 const BASE = 0.8;
 const PLAIN = 0.04;
 const SOFT = 0.5;
 const LATER = 1.0;
 
+// The share of mirrored light that leaves `off` away from the mirrored direction, for a mirror
+// that spreads its light by `spread` to every side, both as angles: most in the mirrored
+// direction itself, evenly less to nothing at `spread`. All directions together add up to 1.
 fn mirrored(off: f32, spread: f32) -> f32 \{
 	return max(0.0, 1.0 - off / spread) / (TURN * (1.0 - sin(spread) / spread));
 \}
 
+// the direction `tilt` away from n (an angle), `about` of the way round it (0 to 1)
 fn tilted(n: vec3f, tilt: f32, about: f32) -> vec3f \{
 	var s: vec3f;
 	if (abs(n.z) < 0.9) \{ s = normalize(cross(n, vec3f(0.0, 0.0, 1.0))); \} else \{ s = normalize(cross(n, vec3f(1.0, 0.0, 0.0))); \}
@@ -469,10 +633,12 @@ fn tilted(n: vec3f, tilt: f32, about: f32) -> vec3f \{
 	return normalize(n * cos(tilt) + (s * cos(TURN * about) + t * sin(TURN * about)) * sin(tilt));
 \}
 
+// how far a face of the given smoothness spreads the light it mirrors, as an angle
 fn spreadOf(smoothness: f32) -> f32 \{
 	return 1.5707963 * (1.0 - smoothness) * (1.0 - smoothness);
 \}
 
+// true when no wall but `own` and no flat surface stops a path on its way from one place to another
 fn isOpen(a: vec3f, b: vec3f, own: i32) -> bool \{
 	var limited = 0;
 	var w = walkAlong(a.xy, b.xy - a.xy);
@@ -497,6 +663,11 @@ fn isOpen(a: vec3f, b: vec3f, own: i32) -> bool \{
 	return true;
 \}
 
+// The light a place gets from the sources by one sharp mirror each. A source seen in a mirror
+// is seen where the source mirrored at the wall is, through the wall. The light is what the
+// point of the wall on that line gets from the source, times the share the face mirrors at
+// that angle; and it has thinned out as the light of a point does that is as far away as the
+// whole way is, of which the wall is only part.
 fn imaged(place: vec3f) -> vec3f \{
 	var sum = vec3f(0.0);
 	for (var i = 0; i < u.wallCount; i++) \{
@@ -540,13 +711,16 @@ fn shade(pos: vec4f) -> vec4f \{
 	var bounced = vec3f(0.0);
 	for (var s = 0; s < u.samples; s++) \{
 		let angle = TURN * (f32(s) + turned) / f32(u.samples);
+		// how steeply the path sets off: every height of the half ball is as likely as another
 		let rise = fract(f32(s) * GOLDEN + lifted);
 		let run = sqrt(1.0 - rise * rise);
 		var org = place;
 		var along = vec3f(cos(angle) * run, sin(angle) * run, rise);
+		// what is left of a face's light by the time it has come back along the path
 		var carried = 1.0;
 		for (var b = 0; b < u.bounces; b++) \{
 			let d = along * u.far;
+			// the nearest wall that stops the path outright, and the two nearest limited walls
 			var best = 2.0;
 			var hit = -1;
 			var first = 2.0;
@@ -579,10 +753,12 @@ fn shade(pos: vec4f) -> vec4f \{
 				if (best < 2.0 || second < 2.0) \{ break; \}
 				walkOn(&w);
 			\}
+			// the second limited wall stops the path as a normal wall would
 			if (second < best) \{
 				best = second;
 				hit = secondHit;
 			\}
+			// a flat surface that is nearer than that wall
 			var level = false;
 			for (var i = 0; i < u.surfaceCount; i++) \{
 				var at: f32;
@@ -591,13 +767,16 @@ fn shade(pos: vec4f) -> vec4f \{
 					level = true;
 				\}
 			\}
+			// down on the ground, or off to the sky
 			if (d.z < 0.0 && (u.floor - org.z) / d.z < best) \{ break; \}
 			if ((hit < 0 && !level) || best > 1.0) \{ break; \}
+			// the face the path arrived on, and what that face is like
 			var normal = vec3f(0.0, 0.0, 1.0);
 			if (along.z > 0.0) \{ normal = vec3f(0.0, 0.0, -1.0); \}
 			var face = vec2f(0.0);
 			if (!level) \{
 				let wall = wallsAt(0, hit);
+				// higher up than the wall throws light back
 				if (org.z + d.z * best > wallsAt(3, hit).z) \{ break; \}
 				normal = vec3f(normalize(vec2f(-wall.w, wall.z)), 0.0);
 				if (dot(normal, along) > 0.0) \{ normal = -normal; \}
@@ -605,11 +784,14 @@ fn shade(pos: vec4f) -> vec4f \{
 				face = faces.zw;
 				if (along.x * wall.w - along.y * wall.z < 0.0) \{ face = faces.xy; \}
 			\}
+			// the shares of the light it mirrors and scatters, at the angle the path left it by
 			let steep = clamp(-dot(normal, along), 0.0, 1.0);
 			let straight = mix(PLAIN, BASE, face.x);
 			let shiny = straight + (1.0 - straight) * pow(1.0 - steep, 5.0);
 			let matt = BASE * (1.0 - face.x) * (1.0 - shiny);
 			let spread = spreadOf(face.y);
+			// what a sharp mirror shows of the sources: worked out for the first face of a path
+			// (see imaged), and softened from there on
 			let sharp = spread < SOFT;
 			let mirror = along - 2.0 * dot(along, normal) * normal;
 			org = org + d * best + normal * NUDGE;
@@ -622,11 +804,15 @@ fn shade(pos: vec4f) -> vec4f \{
 				bounced += carried * (matt * dot(normal, toward) / HALF_TURN + shiny * shown) * light;
 			\}
 			if (chance(&state) * (shiny + matt) < shiny) \{
+				// mirrored: off the mirrored direction more often by little than by much, as
+				// `mirrored` has it
 				let off = spread * (0.5 - sin(asin(1.0 - 2.0 * chance(&state)) / 3.0));
 				along = tilted(mirror, off, chance(&state));
+				// what would leave into the face leaves as far above it
 				if (dot(along, normal) < 0.0) \{ along -= 2.0 * dot(along, normal) * normal; \}
 			\} else \{
 				let tilt = asin(sqrt(chance(&state)));
+				// scattered: more often near the normal, as much as the face shows of itself
 				along = tilted(normal, tilt, chance(&state));
 			\}
 			carried *= shiny + matt;
@@ -637,6 +823,26 @@ fn shade(pos: vec4f) -> vec4f \{
 \}
 "
 
+// Step 2, run several times: each pixel of t_picture averaged with the pixels u.step and
+// 2 * u.step away from it in every direction, the nearer ones counting for more. A pixel on
+// the far side of a wall that stands on the floor is left out, so light never seeps through
+// such a wall, and so is a pixel whose floor lies at another height: the light on a raised
+// floor is not the light on the ground beside it.
+//
+// Where little light is thrown back, few of a pixel's paths find any of it, so that the little
+// there is comes out in spots; and a pixel holds light to the power of 1 / GAMMA, which shows
+// faint light, and its spots, far brighter than it is. So after the runs that were asked for,
+// further runs go on smoothing where the light is dim (u.dim): a pixel whose averaged light is
+// below DIM_LOW takes the average, one above DIM_HIGH keeps what it had, and in between it
+// takes part of each. Light that is bright enough to show how it lies stays as sharp as it was.
+// A run that looks far leaves its own marks where a wall ends, since of two pixels next to each
+// other one may be averaged with what lies past the wall and the other not; the last of these
+// runs look near again and take those marks out.
+//
+// A pixel is averaged with pixels at most 2 * u.step away, so only a wall that reaches into that
+// neighbourhood can lie between it and one of them. Those walls are picked out once per pixel
+// (up to MOST_NEARBY of them; with more, every wall is gone through as before), and each of the
+// pixels around is tested against them alone.
 let private SMOOTH = "
 const DIM_LOW = 0.004;
 const DIM_HIGH = 0.03;
@@ -656,6 +862,8 @@ fn shade(pos: vec4f) -> vec4f \{
 	let place = here.xy;
 	var sum = vec3f(0.0);
 	var shares = 0.0;
+	// the walls that stand at this height and reach into the neighbourhood of the pixel; a wall
+	// counts as half a map unit longer at both ends (see parts)
 	let around = 2.0 * f32(u.step) * abs(u.area.zw - u.area.xy) / u.size + 1.0;
 	var nearby: array<i32, MOST_NEARBY>;
 	var count = 0;
@@ -714,14 +922,28 @@ fn shade(pos: vec4f) -> vec4f \{
 \}
 "
 
+// Step 3: the light t_picture holds for the pixel's place, and the light that place gets
+// straight from the sources, but for those that say theirs is left out.
+//
+// t_picture is smaller than the picture, u.held pixels in size over the same area. The light
+// it holds for a place is that of the four of its pixels round the place, each counting for
+// more the nearer it is (see thrownBack). As in step 2, a pixel on the far side of a wall or on
+// a floor at another height is left out; a place for which all four are, gets none.
+//
+// That light ends at sharp edges: where a wall's shadow begins, and where a source's reach
+// ends. A pixel that such an edge runs through is neither lit nor dark, so the light is taken
+// at u.fine by u.fine places spread evenly over the pixel and averaged; with 1 it is taken at
+// the middle of the pixel only, and edges come out in steps.
 let private SHOW = "
 const MOST_BESIDE = 16;
 
+// the light thrown back to the place a pixel of the picture shows
 fn thrownBack(pixel: vec2f) -> vec3f \{
 	let here = placeOf(pixel);
 	let at = pixel / u.size * u.held - 0.5;
 	let base = vec2i(floor(at));
 	let part = at - vec2f(base);
+	// the walls that stand at this height and reach as far as those four pixels do
 	let around = abs(u.area.zw - u.area.xy) / u.held + 1.0;
 	var beside: array<i32, MOST_BESIDE>;
 	var count = 0;
@@ -794,6 +1016,7 @@ fn shade(pos: vec4f) -> vec4f \{
 	\}
 	let light = thrownBack(pixel) + straight / f32(u.fine * u.fine);
 	var shown = stored(light);
+	// less than one step of a pixel's range of noise hides the steps in a slow fade
 	var state = scramble(u32(pixel.x) + scramble(u32(pixel.y) + 977u));
 	shown += (chance(&state) - 0.5) / 255.0;
 	return vec4f(shown, 1.0);
@@ -1022,7 +1245,7 @@ def private send
 	encoder = null
 	used = 0
 
-// The entries of the tree, four vec4f each, as uploadEntries of test_local_gpu.das lays them out.
+// The entries of the tree, four vec4f each, as entryData of test_local_gpu.das lays them out.
 def cmpEntries(var data: array<float4>)
 	if empty(data)
 		resize(data, 4)
@@ -1157,8 +1380,12 @@ def private gridOf(area: float4; wallData: array<float4>; wallCount: int) : arra
 	return <- data
 
 // Works out the picture of the light and writes it into `into`, width by height pixels over
-// `area` (the least and the greatest x and y), as tracePicture of test_local_gpu.das draws it,
-// step for step. `into` is given up.
+// `area` (the least and the greatest x and y), in the three steps LIGHT describes. walls, lights
+// and flats are as the shaders read them; the first wallCount walls and lightCount sources take
+// part, and every triangle of flats. The light that is thrown back is worked out into one of two
+// textures of half the width and half the height of the picture, smoothed from one into the
+// other, and the last of them goes into the picture. The ground lies at the height `floor`, and
+// the triangles of `floors` are the floors above it. `into` is given up.
 def cmpPicture(area: float4; var wallData: array<float4>; wallCount: int; var lightData: array<float4>; lightCount: int; var flatData: array<float4>; var floorData: array<float4>; width, height, samples, bounces, smoothing, fine: int; floor: float; var into: WGPUTexture)
 	if empty(wallData)
 		resize(wallData, WALL_PIXELS)
