@@ -84,6 +84,7 @@ traced light at its height. Token and tile art stays flat on the map.
 |---|---|
 | `src/test_local_gpu.das` | The script library: ray tests, cover test, path tracer (the shaders are in it), where the light counts as lit, and the functions a caller reaches the three files below by. |
 | `src/webgpu_compute.das` | The ray tests, the cover test and the picture of the light worked out with WebGPU: the same shaders in WGSL, as compute shaders that read storage buffers, with the walls sorted into a grid for the rays of the picture. |
+| `src/cpu_cast.das` | The ray test and the cover test worked out by the library itself, without the graphics card (`cover.rayOnCPU()` and `cover.coverOnCPU()` of the wrapper). The module has the ray test done so: a single ray is answered in a third of the time. The cover test stays with the graphics card, which is the faster from about six targets up. |
 | `src/sight.das` | Single lines of sight through a scene with heights, and what is seen in mirrors. |
 | `src/view3d.das` | The scene in perspective: the camera, what it sees as triangles and lines, and what the mouse is on. |
 | `src/isometric.das` | The outlines of what stands on the scene when it is looked at from the side. |
@@ -112,7 +113,9 @@ What is left of arithmetic in JavaScript is of the kind `x * pixelsPerUnit`: tur
 Foundry says into what the library takes, and sizes and colors of what PIXI draws.
 
 The library keeps what it is given between calls where it is asked often: the walls for lines
-of sight, the lit places, the scene and the camera of the 3D view. `module/lib/test_local_gpu_api.js`
+of sight, the lit places, the scene and the camera of the 3D view, and the scene a ray test,
+a cover test or the picture of the light was last asked about, which is read from its text
+only when the text is another than the time before. `module/lib/test_local_gpu_api.js`
 works nothing out; it copies numbers into the library's memory and back.
 
 ## WebGL and WebGPU
@@ -158,15 +161,31 @@ tries each, taken in turns:
 | The light straight from the sources only | 4 ms | 4 ms |
 | A picture of 1024 pixels, 264 walls | 56 ms | 19 ms |
 | A picture of 2048 pixels, 264 walls | 185 ms | 56 ms |
-| A ray | 0.9 ms | 1.4 ms |
-| A cover test of three targets | 1.0 ms | 1.6 ms |
+
+A ray and the cover test are a handful of rays each and do not use the grid. They can be
+worked out by the library itself as well, without the graphics card (`src/cpu_cast.das`),
+which the page times too, with twenty calls for one time taken:
+
+| | WebGL | WebGPU | The library itself |
+|---|---|---|---|
+| A ray | 0.47 ms | 1.03 ms | 0.14 ms |
+| A ray, 1056 walls | 0.88 ms | 1.47 ms | 0.60 ms |
+| A cover test of three targets | 0.63 ms | 1.15 ms | 0.58 ms |
+| A cover test of three targets, 1056 walls | 1.5 ms | 2.1 ms | 1.1 ms |
+| A cover test of 40 targets, 264 walls | 2.6 ms | 3.1 ms | 4.0 ms |
+| A cover test of 200 targets, 1056 walls | 13 ms | 14 ms | 21 ms |
+
+By way of the graphics card such a test waits for what was drawn and reads it back, which
+takes about as long whatever was asked, and longer with WebGPU, where it goes through a
+canvas. The library itself has nothing to wait for, but takes longer the more directions
+there are to test: it is the faster for a single ray, and for the cover test up to about six
+targets. So the module has the ray test worked out by the library and the cover test by the
+graphics card.
 
 It is the grid that makes the picture faster, not WebGPU: the same shaders without it, going
 through every wall for every ray, took a fifth longer than WebGL's. With it a picture takes two
 thirds of WebGL's time on the test map, and a third with four times the walls, where WebGL
-takes three times as long as before and the grid not twice. A ray and the cover test are a
-handful of rays each, do not use the grid, and are slower on WebGPU by what reading back
-through a canvas costs.
+takes three times as long as before and the grid not twice.
 
 ## Building
 

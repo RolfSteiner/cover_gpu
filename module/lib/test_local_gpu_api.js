@@ -141,6 +141,10 @@ let wgpu = null;
 /** True while the script draws with WebGPU. */
 let onWebGPU = false;
 
+/** True while the ray test, and the cover test, are worked out by the script itself, without the graphics card. */
+let cpuRay = false;
+let cpuCover = false;
+
 /** What the device has reported since the last call, which the next call throws. */
 let deviceError = '';
 
@@ -277,7 +281,9 @@ export const cover = {
 			// Reclaims the script memory of the previous call, whose result was copied out below.
 			M._test_local_gpu_lib_collect(ctx);
 			fresh();
-			const result = onWebGPU
+			const result = cpuRay
+				? M._test_local_gpu_lib_cpu_test(ctx, BigInt(pTree), BigInt(pA), BigInt(pB))
+				: onWebGPU
 				? call(M._test_local_gpu_lib_wgpu_test_end, answersOf((into, rows) => call(M._test_local_gpu_lib_wgpu_test, BigInt(pTree), BigInt(pA), BigInt(pB), into, rows)))
 				: M._test_local_gpu_lib_test(ctx, BigInt(pTree), BigInt(pA), BigInt(pB));
 			const error = M._test_local_gpu_lib_last_error(ctx);
@@ -468,6 +474,21 @@ export const cover = {
 		onWebGPU = true;
 		return true;
 	},
+	/**
+	 * Has `test` be worked out by the script itself (true) or by the graphics card (false, as
+	 * to begin with), whichever of WebGL and WebGPU is in use. The answers are the same.
+	 */
+	rayOnCPU(on = true) {
+		cpuRay = Boolean(on);
+	},
+	/** The same for `testCover`. With more than a few targets the graphics card is the faster. */
+	coverOnCPU(on = true) {
+		cpuCover = Boolean(on);
+	},
+	/** How many times the script has read a scene from its text; it keeps the last one. */
+	get scenesRead() {
+		return M._test_local_gpu_lib_scenes_read(ctx);
+	},
 	/** Has everything work with WebGL again. */
 	useWebGL() {
 		onWebGPU = false;
@@ -558,7 +579,9 @@ export const cover = {
 		const pTargets = floats(targets.flatMap(([x, y, z, top = z, diameter = targetDiameter]) => [x, y, z, top, diameter]));
 		try {
 			M._test_local_gpu_lib_collect(ctx);
-			const result = onWebGPU
+			const result = cpuCover
+				? call(M._test_local_gpu_lib_cpu_test_cover, BigInt(pTree), pSource, pTargets, targets.length, sourceDiameter, points, heights, keep ? 1 : 0)
+				: onWebGPU
 				? call(M._test_local_gpu_lib_wgpu_test_cover_end, answersOf((into, rows) => call(M._test_local_gpu_lib_wgpu_test_cover, BigInt(pTree), pSource, pTargets, targets.length, sourceDiameter, points, heights, into, rows)), keep ? 1 : 0)
 				: call(M._test_local_gpu_lib_test_cover, BigInt(pTree), pSource, pTargets, targets.length, sourceDiameter, points, heights, keep ? 1 : 0);
 			const values = parseJsonValues(readString(result));

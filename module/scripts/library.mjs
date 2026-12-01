@@ -13,7 +13,7 @@
 const FILES = ['test_local_gpu_api.js', 'test_local_gpu_lib.mjs', 'test_local_gpu_lib.wasm'];
 
 /** What the scripts of this module call on the library. */
-const NEEDED = ['test', 'testCover', 'traceLights', 'readPicture', 'canvas', 'litMap', 'setSight', 'standing', 'view', 'useWebGPU'];
+const NEEDED = ['test', 'testCover', 'traceLights', 'readPicture', 'canvas', 'litMap', 'setSight', 'standing', 'view', 'useWebGPU', 'rayOnCPU'];
 
 const address = (file) => new URL(`../lib/${file}`, import.meta.url);
 
@@ -59,5 +59,7 @@ export async function loadLibrary() {
 	if (missing.length) {
 		throw new Error(`an older copy of the library was loaded (it has no ${missing.join(', ')}). Reload the page without its cache (Ctrl+F5).`);
 	}
+	// a single ray is answered sooner by the library itself than by way of the graphics card
+	cover.rayOnCPU();
 	return cover;
 }

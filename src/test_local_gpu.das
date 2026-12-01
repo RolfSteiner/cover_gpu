@@ -13,6 +13,7 @@ require sight
 require view3d
 require isometric
 require webgpu_compute
+require cpu_cast
 require webgpu
 
 // Tests of rays against the walls of a map, a cover test and a path tracer for the map's light,
@@ -997,6 +998,14 @@ var resultDoubles: array<double>
 
 // What a call that is answered in two halves keeps from the first for the second (see coverBegin
 // and wgpu_test).
+// The scene asked about last (see keep).
+var kept: Scene
+var keptText: string
+var keptReady = false
+var keptEntries: array<float4>
+var keptNodes: array<float4>
+// how many times a scene was read from its text
+var parsed = 0
 var heldEntries: array<Entry>
 var heldFlats: array<float4>
 var heldCovers: array<Cover>
@@ -1018,12 +1027,29 @@ def collect
 // wall's bottom to its top, and so does the wall.
 [export]
 def test(var treeS:string; var ta:float3; var tb:float3) : string
-	var inscope scene <- readScene(treeS)
+	keep(treeS)
+	var scene & = kept
 	var inscope entries: array<Entry>
 	flatten(scene.tree, entries, false)
 	uploadEntries(entries)
 	var inscope hits <- castOne(ta, tb - ta, length(entries))
 	return hitsJson(entries, hits)
+
+// test, worked out here instead of by the graphics card. The answer is the same.
+[export]
+def cpu_test(var treeS:string; var ta:float3; var tb:float3) : string
+	keep(treeS)
+	var inscope entries: array<Entry>
+	flatten(kept.tree, entries, false)
+	var inscope data <- entryData(entries)
+	var inscope hits: array<int>
+	cpuOne(ta, tb - ta, data, length(entries), hits)
+	return hitsJson(entries, hits)
+
+// How many times a scene was read from its text since the library was loaded.
+[export]
+def scenes_read : int
+	return parsed
 
 // test's answer: the objects of the entries the ray crosses the box of (hit 1 or 2), then those
 // whose wall it crosses as well (hit 2).
@@ -1126,7 +1152,8 @@ def trace_lights(var treeS:string; lights:float4?; count:int; width:int; height:
 // trace_lights' work. The picture is drawn onto the canvas of the WebGL context, or, with a
 // texture named, into that texture with WebGPU (see wgpu_trace_lights).
 def traceInto(var treeS:string; lights:float4?; count:int; width:int; height:int; samples:int; bounces:int; smoothing:int; wallHeight:float; fine:int; floor:float; ceiling:float; var into:WGPUTexture) : string
-	var inscope scene <- readScene(treeS)
+	keep(treeS)
+	var scene & = kept
 	var inscope entries: array<Entry>
 	flatten(scene.tree, entries, false)
 	var inscope walls <- wallsOf(entries, true, floor, wallHeight)
@@ -1220,11 +1247,20 @@ def test_cover(var treeS:string; var source:float3; targets:float?; count:int; d
 	var inscope masks <- castCover(heldDirections, length(heldEntries), flatCount)
 	return coverEnd(masks, keep)
 
+// test_cover, worked out here instead of by the graphics card. The answer is the same.
+[export]
+def cpu_test_cover(var treeS:string; var source:float3; targets:float?; count:int; ds:float; n:int; m:int; keep:int) : string
+	coverBegin(treeS, source, targets, count, ds, n, m)
+	var inscope masks: array<int>
+	cpuCover(heldDirections, keptEntries, keptNodes, heldFlats, masks)
+	return coverEnd(masks, keep)
+
 // The first half of test_cover, before anything is drawn: the entries that can hide something
 // (heldEntries), the flat surfaces that can (heldFlats), and per target what coverOf prepares
 // (heldCovers), with the directions to test (heldDirections).
 def coverBegin(var treeS: string; source: float3; targets: float?; count: int; ds: float; n, m: int)
-	var inscope scene <- readScene(treeS)
+	keep(treeS)
+	var scene & = kept
 	delete heldEntries
 	flatten(scene.tree, heldEntries, true)
 	delete heldFlats
@@ -1379,6 +1415,7 @@ def seenBetween(eye, near, away, bottom, top: float) : float2
 // LIGHT_SOURCE), unless it says `noFloor`: 1, as a surface does that is not part of what the
 // picture shows.
 def readScene(treeS: string) : Scene
+	parsed ++
 	var jError: string
 	var Jtree = read_json(treeS,jError)
 	var inscope Qtree <- from_JV(Jtree,type<Stree>)
@@ -1393,6 +1430,39 @@ def readScene(treeS: string) : Scene
 			let c = float2(s.t[k * 6 + 4], s.t[k * 6 + 5])
 			push(scene.flats, Flat(one = float4(a.x, a.y, b.x, b.y), two = float4(c.x, c.y, s.z, 0.0), light = s.light != 0, move = s.move != 0, floor = s.move != 0 && s.noFloor == 0))
 	return <- scene
+
+// Has `kept` be the scene of treeS. A caller asks about the same scene many times for each time
+// the scene changes, so the text is read only when it is another than the one before; the text
+// is kept to tell. With the scene are kept what the cover test goes through when it is worked
+// out here (see cpu_cast.das): the entries that stop movement, as numbers, and the cells of the
+// tree they are of.
+def keep(treeS: string)
+	if keptReady && treeS == keptText
+		return
+	keptReady = false
+	delete kept
+	kept <- readScene(treeS)
+	keptText = clone_string(treeS)
+	var inscope entries: array<Entry>
+	delete keptNodes
+	treeData(kept.tree, true, entries, keptNodes)
+	delete keptEntries
+	keptEntries <- entryData(entries)
+	keptReady = true
+
+// flatten, and with it the cells as cpu_cast.das reads them, two float4 each: a cell before the
+// cells below it.
+def treeData(node: Znode; moveOnly: bool; var entries: array<Entry>; var nodes: array<float4>)
+	let place = length(nodes)
+	let first = length(entries)
+	for i in node.objects
+		if !moveOnly || i.move != SENSE_NONE
+			push(entries, Entry(cell = node.bounds, obj = i))
+	push(nodes, float4(node.bounds.min.x, node.bounds.min.y, node.bounds.max.x, node.bounds.max.y))
+	push(nodes, float4(float(first), float(length(entries) - first), 0.0, 0.0))
+	for i in node.nodes
+		treeData(i, moveOnly, entries, nodes)
+	nodes[place + 1].z = float(length(nodes) / 2)
 
 // Adds one entry per object of the cell and of the cells below it: a cell's own objects, then
 // each of its child cells. With moveOnly, objects whose wall lets movement through are left out.
@@ -1455,7 +1525,8 @@ def floorsOf(flats: array<Flat>; ground: float; ceiling: float) : array<float4>
 // and the visible parts are found again if it adds a wall. All of it happens level, at the
 // height of p: a wall that does not stand at that height is not there.
 def visibleParts(treeS: string; p: float3) : Sight
-	var inscope scene <- readScene(treeS)
+	keep(treeS)
+	var scene & = kept
 	var inscope entries: array<Entry>
 	flatten(scene.tree, entries, false)
 	uploadEntries(entries)
@@ -2374,7 +2445,8 @@ def wgpu_use(var device: WGPUDevice)
 // again with a texture that has them.
 [export]
 def wgpu_test(var treeS:string; var ta:float3; var tb:float3; var into:WGPUTexture; room:int) : int
-	var inscope scene <- readScene(treeS)
+	keep(treeS)
+	var scene & = kept
 	delete heldEntries
 	flatten(scene.tree, heldEntries, false)
 	var inscope data <- entryData(heldEntries)
