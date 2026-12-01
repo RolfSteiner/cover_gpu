@@ -270,13 +270,15 @@ void main() \{
 // straight from the sources, and after bouncing off walls and flat surfaces. A face of a wall
 // scatters light to all sides, mirrors it, or does some of each (see BOUNCE_SOURCE).
 //
-// It is drawn in three steps, each a program of its own (see tracePicture):
+// It is drawn in three steps, each a program of its own (see tracePicture). The first two work
+// on a picture of half the width and half the height: the light that is thrown back lies soft
+// on the floor, and a quarter of the pixels is a quarter of the work.
 //  1. BOUNCE_SOURCE finds the light that is thrown back to the floor, by path tracing. It is
 //     noisy: each pixel follows a handful of random paths.
 //  2. SMOOTH_SOURCE takes the noise out by averaging each pixel with pixels around it, several
 //     times over, each time looking twice as far. It never averages across a wall.
-//  3. SHOW_SOURCE adds the light that comes straight from the sources, which needs no
-//     smoothing, and writes the picture.
+//  3. SHOW_SOURCE brings that light to the size of the picture, adds the light that comes
+//     straight from the sources, which needs no smoothing, and writes the picture.
 //
 // LIGHT_SOURCE is what the three share. A wall is four pixels of u_walls: its origin and
 // direction on the map, then how it acts on light, the way Foundry's ClockwiseSweepPolygon
@@ -355,6 +357,20 @@ vec3 stored(vec3 light) \{
 
 vec3 unstored(vec3 held) \{
 	return pow(held, vec3(GAMMA));
+\}
+
+// True when the wall lies between the two places. It is hitsWall with the wall half a map unit
+// longer at both ends: the pixels lie in a grid, so the line between two of them can run
+// exactly through the point where two walls meet, and would count as crossing neither.
+bool parts(vec2 from, vec2 to, vec4 wall) \{
+	vec2 d = to - from;
+	vec2 w = wall.xy - from;
+	float den = d.x * wall.w - d.y * wall.z;
+	if (den == 0.0) return false;
+	float t = (w.x * wall.w - w.y * wall.z) / den;
+	float u = (w.x * d.y - w.y * d.x) / den;
+	float spare = 0.5 / max(length(wall.zw), 0.001);
+	return t >= 0.0 && t <= 1.0 && u >= -spare && u <= 1.0 + spare;
 \}
 
 uint scramble(uint v) \{
@@ -722,29 +738,21 @@ void main() \{
 // A run that looks far leaves its own marks where a wall ends, since of two pixels next to each
 // other one may be averaged with what lies past the wall and the other not; the last of these
 // runs look near again and take those marks out.
+//
+// A pixel is averaged with pixels at most 2 * u_step away, so only a wall that reaches into that
+// neighbourhood can lie between it and one of them. Those walls are picked out once per pixel
+// (up to MOST_NEARBY of them; with more, every wall is gone through as before), and each of the
+// pixels around is tested against them alone.
 let SMOOTH_SOURCE = "
 uniform sampler2D u_picture;
 uniform int u_step;
 uniform int u_dim;
 const float DIM_LOW = 0.004;
 const float DIM_HIGH = 0.03;
+const int MOST_NEARBY = 24;
 
 float share(int apart) \{
 	return apart == 0 ? 0.375 : (apart == 1 ? 0.25 : 0.0625);
-\}
-
-// True when the wall lies between the two places. It is hitsWall with the wall half a map unit
-// longer at both ends: the pixels lie in a grid, so the line between two of them can run
-// exactly through the point where two walls meet, and would count as crossing neither.
-bool parts(vec2 from, vec2 to, vec4 wall) \{
-	vec2 d = to - from;
-	vec2 w = wall.xy - from;
-	float den = d.x * wall.w - d.y * wall.z;
-	if (den == 0.0) return false;
-	float t = (w.x * wall.w - w.y * wall.z) / den;
-	float u = (w.x * d.y - w.y * d.x) / den;
-	float spare = 0.5 / max(length(wall.zw), 0.001);
-	return t >= 0.0 && t <= 1.0 && u >= -spare && u <= 1.0 + spare;
 \}
 
 void main() \{
@@ -753,6 +761,25 @@ void main() \{
 	vec2 place = here.xy;
 	vec3 sum = vec3(0.0);
 	float shares = 0.0;
+	// the walls that stand at this height and reach into the neighbourhood of the pixel; a wall
+	// counts as half a map unit longer at both ends (see parts)
+	vec2 around = 2.0 * float(u_step) * abs(u_area.zw - u_area.xy) / u_size + 1.0;
+	int nearby[MOST_NEARBY];
+	int count = 0;
+	bool all = false;
+	for (int w = 0; w < u_wallCount; w++) \{
+		vec4 stands = texelFetch(u_walls, ivec2(3, w), 0);
+		if (here.z < stands.x || here.z > stands.y) continue;
+		vec4 wall = texelFetch(u_walls, ivec2(0, w), 0);
+		vec2 low = min(wall.xy, wall.xy + wall.zw);
+		vec2 high = max(wall.xy, wall.xy + wall.zw);
+		if (low.x > place.x + around.x || high.x < place.x - around.x || low.y > place.y + around.y || high.y < place.y - around.y) continue;
+		if (count == MOST_NEARBY) \{
+			all = true;
+			break;
+		\}
+		nearby[count++] = w;
+	\}
 	for (int j = -2; j <= 2; j++) \{
 		for (int i = -2; i <= 2; i++) \{
 			ivec2 other = pixel + ivec2(i, j) * u_step;
@@ -761,12 +788,21 @@ void main() \{
 			if (abs(across.z - here.z) > 0.5) continue;
 			vec2 there = across.xy;
 			bool parted = false;
-			for (int w = 0; w < u_wallCount; w++) \{
-				vec4 stands = texelFetch(u_walls, ivec2(3, w), 0);
-				if (here.z < stands.x || here.z > stands.y) continue;
-				if (parts(place, there, texelFetch(u_walls, ivec2(0, w), 0))) \{
-					parted = true;
-					break;
+			if (all) \{
+				for (int w = 0; w < u_wallCount; w++) \{
+					vec4 stands = texelFetch(u_walls, ivec2(3, w), 0);
+					if (here.z < stands.x || here.z > stands.y) continue;
+					if (parts(place, there, texelFetch(u_walls, ivec2(0, w), 0))) \{
+						parted = true;
+						break;
+					\}
+				\}
+			\} else \{
+				for (int n = 0; n < count; n++) \{
+					if (parts(place, there, texelFetch(u_walls, ivec2(0, nearby[n]), 0))) \{
+						parted = true;
+						break;
+					\}
 				\}
 			\}
 			if (parted) continue;
@@ -784,8 +820,13 @@ void main() \{
 \}
 "
 
-// Step 3: the light u_picture holds for the pixel, and the light the pixel's place gets
+// Step 3: the light u_picture holds for the pixel's place, and the light that place gets
 // straight from the sources, but for those that say theirs is left out.
+//
+// u_picture is smaller than the picture, u_held pixels in size over the same area. The light
+// it holds for a place is that of the four of its pixels round the place, each counting for
+// more the nearer it is (see thrownBack). As in step 2, a pixel on the far side of a wall or on
+// a floor at another height is left out; a place for which all four are, gets none.
 //
 // That light ends at sharp edges: where a wall's shadow begins, and where a source's reach
 // ends. A pixel that such an edge runs through is neither lit nor dark, so the light is taken
@@ -793,7 +834,69 @@ void main() \{
 // the middle of the pixel only, and edges come out in steps.
 let SHOW_SOURCE = "
 uniform sampler2D u_picture;
+uniform vec2 u_held;
 uniform int u_fine;
+const int MOST_BESIDE = 16;
+
+// the light thrown back to the place a pixel of the picture shows
+vec3 thrownBack(vec2 pixel) \{
+	vec3 here = placeOf(pixel);
+	vec2 at = pixel / u_size * u_held - 0.5;
+	ivec2 base = ivec2(floor(at));
+	vec2 part = at - vec2(base);
+	// the walls that stand at this height and reach as far as those four pixels do
+	vec2 around = abs(u_area.zw - u_area.xy) / u_held + 1.0;
+	int beside[MOST_BESIDE];
+	int count = 0;
+	bool all = false;
+	for (int w = 0; w < u_wallCount; w++) \{
+		vec4 stands = texelFetch(u_walls, ivec2(3, w), 0);
+		if (here.z < stands.x || here.z > stands.y) continue;
+		vec4 wall = texelFetch(u_walls, ivec2(0, w), 0);
+		vec2 low = min(wall.xy, wall.xy + wall.zw);
+		vec2 high = max(wall.xy, wall.xy + wall.zw);
+		if (low.x > here.x + around.x || high.x < here.x - around.x || low.y > here.y + around.y || high.y < here.y - around.y) continue;
+		if (count == MOST_BESIDE) \{
+			all = true;
+			break;
+		\}
+		beside[count++] = w;
+	\}
+	vec3 sum = vec3(0.0);
+	float shares = 0.0;
+	for (int j = 0; j <= 1; j++) \{
+		for (int i = 0; i <= 1; i++) \{
+			ivec2 other = base + ivec2(i, j);
+			if (other.x < 0 || other.y < 0 || other.x >= int(u_held.x) || other.y >= int(u_held.y)) continue;
+			vec2 middle = (vec2(other) + 0.5) / u_held;
+			vec2 there = vec2(mix(u_area.x, u_area.z, middle.x), mix(u_area.w, u_area.y, middle.y));
+			if (abs(floorAt(there) - here.z) > 0.5) continue;
+			bool parted = false;
+			if (all) \{
+				for (int w = 0; w < u_wallCount; w++) \{
+					vec4 stands = texelFetch(u_walls, ivec2(3, w), 0);
+					if (here.z < stands.x || here.z > stands.y) continue;
+					if (parts(here.xy, there, texelFetch(u_walls, ivec2(0, w), 0))) \{
+						parted = true;
+						break;
+					\}
+				\}
+			\} else \{
+				for (int n = 0; n < count; n++) \{
+					if (parts(here.xy, there, texelFetch(u_walls, ivec2(0, beside[n]), 0))) \{
+						parted = true;
+						break;
+					\}
+				\}
+			\}
+			if (parted) continue;
+			float share = (i == 0 ? 1.0 - part.x : part.x) * (j == 0 ? 1.0 - part.y : part.y);
+			sum += unstored(texelFetch(u_picture, other, 0).rgb) * share;
+			shares += share;
+		\}
+	\}
+	return shares > 0.0001 ? sum / shares : vec3(0.0);
+\}
 
 void main() \{
 	vec2 pixel = gl_FragCoord.xy;
@@ -808,7 +911,7 @@ void main() \{
 			\}
 		\}
 	\}
-	vec3 light = unstored(texelFetch(u_picture, ivec2(pixel), 0).rgb) + straight / float(u_fine * u_fine);
+	vec3 light = thrownBack(pixel) + straight / float(u_fine * u_fine);
 	vec3 shown = stored(light);
 	// less than one step of a pixel's range of noise hides the steps in a slow fade
 	uint state = scramble(uint(pixel.x) + scramble(uint(pixel.y) + 977u));
@@ -821,14 +924,16 @@ void main() \{
 // diagonal.
 let HALF_LIGHT = 0.15
 
-// Step 2 of the picture is run at most this many times; each run looks twice as far.
+// Step 2 of the picture is asked for at most this many times; each run looks twice as far. The
+// runs are counted in pixels of the picture: the first looks at the pixels next to each one.
+// Step 2 works on a picture of half the size, where that is half a pixel, and bringing the
+// light to the size of the picture (see SHOW_SOURCE) does what that run would: so one run
+// fewer is made than was asked for, each looking as far on the map as it would in the picture.
 let MOST_SMOOTHING = 6
 
 // After those runs, step 2 is run this many times more for the dim light only (see
-// SMOOTH_SOURCE), each looking twice as far again, and then this many times looking near again,
-// the last at the pixels next to each one.
+// SMOOTH_SOURCE), each looking twice as far again, and then once more looking near.
 let DIM_SMOOTHING = 2
-let DIM_CLOSING = 2
 
 // Step 3 takes the light straight from the sources at this many places of a pixel's side at most.
 let MOST_FINE = 4
@@ -1611,9 +1716,9 @@ def castCover(var rays: array<float4>; entryCount: int; flatCount: int) : array<
 // Draws the picture of the light of the sources onto the canvas, width by height pixels over
 // `area`, in the three steps LIGHT_SOURCE describes. walls, lights and flats are as the shaders
 // read them; the first wallCount walls and lightCount sources take part, and every triangle of
-// flats. The light that is thrown back is drawn into one of two textures the size of the
-// picture, smoothed from one into the other `smoothing` times, and the last of them goes into
-// the picture on the canvas. The ground lies at the height `floor`, the triangles of `floors`
+// flats. The light that is thrown back is drawn into one of two textures of half the width and
+// half the height of the picture, smoothed from one into the other, and the last of them goes
+// into the picture on the canvas. The ground lies at the height `floor`, the triangles of `floors`
 // are the floors above it (as flatsOf lists surfaces), and the light straight from the sources
 // is taken at fine by fine places of each pixel.
 def tracePicture(area: AABB; var walls: array<float4>; wallCount: int; var lights: array<float4>; lightCount: int; var flats: array<float4>; var floors: array<float4>; width, height, samples, bounces, smoothing, fine: int; floor: float)
@@ -1636,11 +1741,14 @@ def tracePicture(area: AABB; var walls: array<float4>; wallCount: int; var light
 		resize(floors, FLAT_PIXELS)
 	glActiveTexture(GL_TEXTURE7)
 	uploadFloats(floorsTexture, FLAT_PIXELS, length(floors) / FLAT_PIXELS, floors)
+	// the light that is thrown back is worked out at half the size of the picture
+	let heldWidth = (width + 1) / 2
+	let heldHeight = (height + 1) / 2
 	glActiveTexture(GL_TEXTURE5)
 	for picture in [[uint pictureA; pictureB]]
 		glBindTexture(GL_TEXTURE_2D, picture)
-		glTexImage2D(GL_TEXTURE_2D, 0, int(GL_RGBA8), width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, null)
-	glViewport(0, 0, width, height)
+		glTexImage2D(GL_TEXTURE_2D, 0, int(GL_RGBA8), heldWidth, heldHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, null)
+	glViewport(0, 0, heldWidth, heldHeight)
 	glBindVertexArray(fullTarget)
 	glBindFramebuffer(GL_FRAMEBUFFER, pictureTarget)
 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, pictureA, 0)
@@ -1649,21 +1757,27 @@ def tracePicture(area: AABB; var walls: array<float4>; wallCount: int; var light
 	var next = pictureB
 	if bounces > 0
 		let across = length(float2(area.max.x - area.min.x, area.max.y - area.min.y))
-		lightProgram(bounceProgram, area, wallCount, lightCount, flatCount, floorCount, width, height, floor)
+		lightProgram(bounceProgram, area, wallCount, lightCount, flatCount, floorCount, heldWidth, heldHeight, floor)
 		// long enough to leave the map from anywhere on it
 		glUniform1f(glGetUniformLocation(bounceProgram, "u_far"), across * 2.0)
-		glUniform1i(glGetUniformLocation(bounceProgram, "u_samples"), clamp(samples, 1, 1024))
+		// A pixel here stands for four of the picture. With the paths asked for it would follow a
+		// quarter of the paths in all, and the light would come out in spots where it is neither
+		// dim nor smoothed far; with twice as many it is as even as at the full size, at half the
+		// paths.
+		glUniform1i(glGetUniformLocation(bounceProgram, "u_samples"), clamp(samples * 2, 1, 1024))
 		glUniform1i(glGetUniformLocation(bounceProgram, "u_bounces"), clamp(bounces, 0, 16))
 		glDrawArrays(GL_TRIANGLES, 0, 3)
-		lightProgram(smoothProgram, area, wallCount, lightCount, flatCount, floorCount, width, height, floor)
+		lightProgram(smoothProgram, area, wallCount, lightCount, flatCount, floorCount, heldWidth, heldHeight, floor)
 		glUniform1i(glGetUniformLocation(smoothProgram, "u_picture"), 5)
-		// a picture that is not to be smoothed is left as it is, its dim light too
-		let runs = clamp(smoothing, 0, MOST_SMOOTHING)
-		let all = runs > 0 ? runs + DIM_SMOOTHING + DIM_CLOSING : 0
-		for run in range(all)
+		// A picture that is not to be smoothed is left as it is, its dim light too. Otherwise: the
+		// runs asked for but the first (see MOST_SMOOTHING), the runs for the dim light that look
+		// farther still, and one for it that looks near again.
+		let runs = clamp(smoothing, 0, MOST_SMOOTHING) - 1
+		let far = runs + DIM_SMOOTHING
+		for run in range(runs >= 0 ? far + 1 : 0)
 			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, next, 0)
 			glBindTexture(GL_TEXTURE_2D, held)
-			glUniform1i(glGetUniformLocation(smoothProgram, "u_step"), 1 << (run < runs + DIM_SMOOTHING ? run : all - 1 - run))
+			glUniform1i(glGetUniformLocation(smoothProgram, "u_step"), run < far ? 1 << run : 1)
 			glUniform1i(glGetUniformLocation(smoothProgram, "u_dim"), run >= runs ? 1 : 0)
 			glDrawArrays(GL_TRIANGLES, 0, 3)
 			swap(held, next)
@@ -1672,9 +1786,11 @@ def tracePicture(area: AABB; var walls: array<float4>; wallCount: int; var light
 		glClearColor(0.0, 0.0, 0.0, 1.0)
 		glClear(GL_COLOR_BUFFER_BIT)
 	glBindFramebuffer(GL_FRAMEBUFFER, 0u)
+	glViewport(0, 0, width, height)
 	lightProgram(showProgram, area, wallCount, lightCount, flatCount, floorCount, width, height, floor)
 	glBindTexture(GL_TEXTURE_2D, held)
 	glUniform1i(glGetUniformLocation(showProgram, "u_picture"), 5)
+	glUniform2f(glGetUniformLocation(showProgram, "u_held"), float(heldWidth), float(heldHeight))
 	glUniform1i(glGetUniformLocation(showProgram, "u_fine"), clamp(fine, 1, MOST_FINE))
 	glDrawArrays(GL_TRIANGLES, 0, 3)
 	// reading a pixel back makes the call wait until the picture is drawn
